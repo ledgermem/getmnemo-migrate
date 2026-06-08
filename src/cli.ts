@@ -31,7 +31,7 @@ function buildAdapterConfig(opts: CommonAdapterOpts): AdapterConfig {
 function getMnemoClient(): Mnemo {
   const apiKey = process.env.GETMNEMO_API_KEY;
   const workspaceId = process.env.GETMNEMO_WORKSPACE_ID;
-  const apiUrl = process.env.GETMNEMO_API_URL ?? "https://api.getmnemo.xyz";
+  const apiUrl = process.env.GETMNEMO_API_URL ?? "https://api.mnemohq.com";
   if (!apiKey || !workspaceId) {
     throw new Error(
       "GETMNEMO_API_KEY and GETMNEMO_WORKSPACE_ID must be set (run `getmnemo login` from @mnemo/cli or export them).",
