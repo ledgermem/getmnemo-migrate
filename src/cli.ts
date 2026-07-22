@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { Command, Option } from "commander";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import cliProgress from "cli-progress";
 import kleur from "kleur";
 import ora from "ora";
@@ -19,7 +21,7 @@ import {
 import { migrate, planMigration, reconcileMigration } from "./lib/migrator.js";
 import { MnemoWriter } from "./lib/mnemo-writer.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 
 interface CommonAdapterOpts {
   file?: string;
@@ -278,9 +280,13 @@ async function main(): Promise<void> {
   }
 }
 
-const isMain =
-  import.meta.url === `file://${process.argv[1]}` ||
-  process.argv[1]?.endsWith("cli.js") ||
-  process.argv[1]?.endsWith("cli.ts");
+function isMainModule(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
 
-if (isMain) void main();
+if (isMainModule()) void main();

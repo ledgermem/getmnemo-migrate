@@ -1,6 +1,6 @@
 {
   "name": "getmnemo-migrate",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Resumable CLI for importing historical documents and memories into Mnemo.",
   "type": "module",
   "bin": {
