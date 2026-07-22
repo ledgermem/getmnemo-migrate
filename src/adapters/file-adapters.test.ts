@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DirectoryAdapter } from "./directory.js";
 import { RawCsvAdapter } from "./raw-csv.js";
 import { RawJsonAdapter } from "./raw-json.js";
+import { RawJsonlAdapter } from "./raw-jsonl.js";
 
 async function collect(adapter: { iterate(): AsyncIterable<unknown> }): Promise<unknown[]> {
   const records: unknown[] = [];
@@ -95,5 +96,45 @@ describe("file adapters", () => {
       Company: "Acme",
       Status: "Customer",
     });
+  });
+
+  it("maps each record to its own destination container", async () => {
+    const file = join(directory, "customers.csv");
+    await fs.writeFile(file, "id,notes,customer\n1,Alpha note,customer:alpha\n");
+    const adapter = new RawCsvAdapter({
+      file,
+      map: "content=notes,id=id,container=customer",
+    });
+
+    await expect(collect(adapter)).resolves.toEqual([
+      {
+        sourceId: "1",
+        content: "Alpha note",
+        contentType: undefined,
+        containerTag: "customer:alpha",
+        metadata: { source: "raw-csv", file },
+      },
+    ]);
+  });
+
+  it("reports malformed JSONL records and continues with valid records", async () => {
+    const file = join(directory, "mixed.jsonl");
+    await fs.writeFile(
+      file,
+      '{"id":"1","content":"first"}\nnot-json\n{"id":"3","content":"third"}\n',
+    );
+    const adapter = new RawJsonlAdapter({ file });
+    const issues: Array<{ sourceId: string; error: string }> = [];
+    adapter.setIssueHandler((issue) => issues.push(issue));
+
+    const records = await collect(adapter) as Array<{ sourceId?: string }>;
+
+    expect(records.map((record) => record.sourceId)).toEqual(["1", "3"]);
+    expect(issues).toEqual([
+      {
+        sourceId: "line:2",
+        error: expect.stringContaining("Invalid JSON on line 2"),
+      },
+    ]);
   });
 });
