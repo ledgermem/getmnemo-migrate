@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Adapter, type SourceRecord } from "./adapters/base.js";
-import { listJobs, requestCancellation } from "./lib/jobs.js";
+import { listJobs, loadFailures, requestCancellation } from "./lib/jobs.js";
 import { migrate, planMigration, reconcileMigration } from "./lib/migrator.js";
 import type {
   DestinationWriter,
@@ -26,6 +26,14 @@ class MockAdapter extends Adapter {
 
   async *iterate(): AsyncIterable<SourceRecord> {
     for (const record of this.records) yield record;
+  }
+}
+
+class IssueAdapter extends MockAdapter {
+  async *iterate(): AsyncIterable<SourceRecord> {
+    yield { sourceId: "1", content: "valid" };
+    await this.reportIssue({ sourceId: "line:2", error: "invalid JSON" });
+    yield { sourceId: "3", content: "also valid" };
   }
 }
 
@@ -122,6 +130,30 @@ describe("migrate", () => {
       "customer:one",
       "customer:two",
     ]);
+  });
+
+  it("journals malformed source records without stopping valid writes", async () => {
+    const writer = new MockWriter();
+    const job = await migrate(new IssueAdapter([]), writer, options("memory"));
+
+    expect(job.written).toBe(2);
+    expect(job.failed).toBe(1);
+    expect(job.status).toBe("completed_with_errors");
+    await expect(loadFailures(job.id)).resolves.toEqual([
+      expect.objectContaining({ sourceId: "line:2", kind: "source", error: "invalid JSON" }),
+    ]);
+  });
+
+  it("can create a new job that writes only selected failed source ids", async () => {
+    const writer = new MockWriter();
+    const job = await migrate(new MockAdapter(RECORDS), writer, {
+      ...options("memory"),
+      includeSourceIds: new Set(["2"]),
+      retryOf: "mig_original",
+    });
+
+    expect(writer.calls.map((call) => call.record.sourceId)).toEqual(["2"]);
+    expect(job.retryOf).toBe("mig_original");
   });
 
   it("resumes by retrying only unresolved records", async () => {
