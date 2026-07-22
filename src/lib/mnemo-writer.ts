@@ -4,6 +4,8 @@ import type { ImportLane, SourceRecord } from "../adapters/index.js";
 const MAX_DOCUMENT_CHARS = 450_000;
 const MAX_MEMORY_CHARS = 3_900;
 const MAX_ATTEMPTS = 5;
+const MAX_BATCH_DOCUMENTS = 50;
+const MAX_BATCH_BODY_BYTES = 64_000;
 
 export interface WriteOptions {
   lane: ImportLane;
@@ -16,6 +18,13 @@ export interface WriteResult {
   remoteJobIds: string[];
 }
 
+export interface BatchWriteInput {
+  record: SourceRecord;
+  options: WriteOptions;
+}
+
+export type BatchWriteResult = WriteResult | Error;
+
 export interface RemoteJob {
   id: string;
   status: string;
@@ -24,6 +33,7 @@ export interface RemoteJob {
 
 export interface DestinationWriter {
   write(record: SourceRecord, options: WriteOptions): Promise<WriteResult>;
+  writeBatch?(inputs: BatchWriteInput[]): Promise<BatchWriteResult[]>;
   getJobs(ids: string[]): Promise<RemoteJob[]>;
 }
 
@@ -35,6 +45,13 @@ export interface MnemoWriterConfig {
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+class MnemoHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "MnemoHttpError";
+  }
 }
 
 export function sourceIdentity(record: SourceRecord): string {
@@ -100,7 +117,10 @@ export class MnemoWriter implements DestinationWriter {
         if (response.ok) return (await response.json()) as T;
 
         const body = await response.text();
-        lastError = new Error(`Mnemo request failed: ${response.status} ${body.slice(0, 500)}`);
+        lastError = new MnemoHttpError(
+          response.status,
+          `Mnemo request failed: ${response.status} ${body.slice(0, 500)}`,
+        );
         if (response.status !== 429 && response.status < 500) throw lastError;
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
@@ -117,11 +137,93 @@ export class MnemoWriter implements DestinationWriter {
       : this.writeMemory(record, options);
   }
 
+  async writeBatch(inputs: BatchWriteInput[]): Promise<BatchWriteResult[]> {
+    if (inputs.length === 0) return [];
+    if (inputs.some(({ record, options }) =>
+      options.lane !== "document" || splitDocument(record.content).length !== 1)) {
+      return Promise.all(inputs.map(({ record, options }) =>
+        this.write(record, options).catch((error: unknown) =>
+          error instanceof Error ? error : new Error(String(error)))));
+    }
+
+    const outputs: BatchWriteResult[] = [];
+    let offset = 0;
+    while (offset < inputs.length) {
+      let end = Math.min(offset + MAX_BATCH_DOCUMENTS, inputs.length);
+      let documents = inputs.slice(offset, end).map(({ record, options }) =>
+        this.documentPayload(record, options));
+      while (documents.length > 1 && Buffer.byteLength(JSON.stringify({ documents })) > MAX_BATCH_BODY_BYTES) {
+        end -= 1;
+        documents = inputs.slice(offset, end).map(({ record, options }) =>
+          this.documentPayload(record, options));
+      }
+
+      if (Buffer.byteLength(JSON.stringify({ documents })) > MAX_BATCH_BODY_BYTES) {
+        const input = inputs[offset]!;
+        outputs.push(await this.write(input.record, input.options).catch((error: unknown) =>
+          error instanceof Error ? error : new Error(String(error))));
+        offset += 1;
+        continue;
+      }
+
+      try {
+        const response = await this.request<{
+          results: Array<{
+            index: number;
+            status: "accepted" | "failed";
+            jobId?: string;
+            reused?: boolean;
+            error?: string;
+          }>;
+        }>("/v1/documents/batch", {
+          method: "POST",
+          body: JSON.stringify({ documents }),
+        });
+        const byIndex = new Map(response.results.map((result) => [result.index, result]));
+        for (let index = 0; index < documents.length; index += 1) {
+          const result = byIndex.get(index);
+          if (!result) {
+            outputs.push(new Error(`Mnemo batch response omitted item ${index}`));
+          } else if (result.status === "failed") {
+            outputs.push(new Error(result.error ?? `Mnemo batch item ${index} failed`));
+          } else if (!result.jobId) {
+            outputs.push(new Error(`Mnemo batch item ${index} did not return a job id`));
+          } else {
+            outputs.push({ reused: result.reused === true, remoteJobIds: [result.jobId] });
+          }
+        }
+      } catch (error) {
+        if (error instanceof MnemoHttpError && [404, 405, 501].includes(error.status)) {
+          const fallback = await Promise.all(inputs.slice(offset, end).map(({ record, options }) =>
+            this.write(record, options).catch((writeError: unknown) =>
+              writeError instanceof Error ? writeError : new Error(String(writeError)))));
+          outputs.push(...fallback);
+        } else {
+          const normalized = error instanceof Error ? error : new Error(String(error));
+          outputs.push(...documents.map(() => normalized));
+        }
+      }
+      offset = end;
+    }
+    return outputs;
+  }
+
   private importMetadata(record: SourceRecord, source: string): Record<string, unknown> {
     return {
       ...(record.metadata ?? {}),
       importSource: source,
       importSourceId: sourceIdentity(record),
+    };
+  }
+
+  private documentPayload(record: SourceRecord, options: WriteOptions): Record<string, unknown> {
+    const identity = sourceIdentity(record);
+    return {
+      containerTag: options.containerTag,
+      content: record.content,
+      contentType: record.contentType ?? "record",
+      customId: `imp_${sha256(`${options.source}:${identity}`)}`,
+      metadata: this.importMetadata(record, options.source),
     };
   }
 

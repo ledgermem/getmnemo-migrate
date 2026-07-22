@@ -50,6 +50,24 @@ async function processBatch(
   writer: DestinationWriter,
   options: MigrateOptions,
 ): Promise<RecordOutcome[]> {
+  if (writer.writeBatch) {
+    const inputs = records.map((record) => ({
+      record,
+      options: {
+        lane: options.lane,
+        source: adapter.name,
+        containerTag: record.containerTag ?? options.containerTag,
+      },
+    }));
+    const results = await writer.writeBatch(inputs);
+    return records.map((record, index): RecordOutcome => {
+      const sourceId = sourceIdentity(record);
+      const result = results[index];
+      if (!result) return { kind: "failure", sourceId, error: "batch writer omitted a result" };
+      if (result instanceof Error) return { kind: "failure", sourceId, error: result.message };
+      return { kind: "success", sourceId, ...result };
+    });
+  }
   return Promise.all(
     records.map(async (record): Promise<RecordOutcome> => {
       const sourceId = sourceIdentity(record);
@@ -57,7 +75,7 @@ async function processBatch(
         const result = await writer.write(record, {
           lane: options.lane,
           source: adapter.name,
-          containerTag: options.containerTag,
+          containerTag: record.containerTag ?? options.containerTag,
         });
         return { kind: "success", sourceId, ...result };
       } catch (error) {
