@@ -43,9 +43,15 @@ getmnemo-migrate from raw-csv \
   --map 'content=*,id=Record ID' \
   --container pilot:customer-name \
   --concurrency 5
+
+getmnemo-migrate reconcile mig_... --json
+getmnemo-migrate retry-failed mig_... --json
+getmnemo-migrate verify mig_... \
+  --questions ./acceptance-questions.json \
+  --json
 ```
 
-Record the migration job ID and keep the local migration directory until acceptance is complete. A paused or interrupted import is resumed with `getmnemo-migrate resume <jobId>`; it does not restart successful records.
+Record the migration job ID and keep the local migration directory until acceptance is complete. A paused or interrupted import is resumed with `getmnemo-migrate resume <jobId>`; it does not restart successful records. Malformed rows and write failures are isolated in the job journal, and `retry-failed` creates a separate auditable retry job for unresolved writes.
 
 ## Runtime API Contract
 
@@ -53,7 +59,8 @@ The integrated system needs three Mnemo operations:
 
 | Operation | Endpoint | Purpose |
 | --- | --- | --- |
-| Add source material | `POST /v1/documents` | Asynchronous ingestion with provenance and deterministic `customId`. |
+| Add source material | `POST /v1/documents/batch` | Bounded asynchronous ingestion with per-record results, provenance, and deterministic `customId`. |
+| Single-write fallback | `POST /v1/documents` | Used automatically for oversized records or older API deployments. |
 | Check ingestion | `GET /v1/jobs?ids=...` | Completion and failure reconciliation in groups of at most 50 job IDs. |
 | Retrieve context | `POST /v1/search` | Scoped retrieval for the governance layer before an agent acts. |
 
@@ -69,6 +76,7 @@ The pilot is ready for agent integration when all of the following are true:
 - the final report has no pending jobs and any failed records are explained or retried;
 - rerunning or resuming does not create duplicate source records;
 - customer-approved test questions retrieve the expected current context and provenance;
+- the machine-readable verification report has zero failed questions;
 - searches cannot cross the pilot customer’s workspace and container boundary;
 - removing Mnemo access from the governance service prevents further reads and writes.
 

@@ -26,6 +26,8 @@ getmnemo-migrate from raw-csv \
   --container pilot:customer-name
 ```
 
+Small documents are sent through Mnemo's bulk endpoint in bounded batches. If the destination is running an older API without that endpoint, the CLI falls back to the existing single-document calls automatically.
+
 The `content=*` mapping serializes each complete CSV or JSON record. For cleaner source data, map a specific field instead, such as `content=notes,id=record_id,company=company`.
 
 ## Import Lanes
@@ -56,13 +58,15 @@ getmnemo-migrate from raw-json \
   --container pilot:customer-name
 ```
 
+Map `container=<field>` when one approved export contains multiple customers. Each record is then written to its own isolated container; `--container` remains the fallback.
+
 ## Provider Sources
 
 | Source | Source credentials | Useful options |
 | --- | --- | --- |
 | `mem0` | `MEM0_API_KEY` | `--user`, `--base-url` |
 | `zep` | `ZEP_API_KEY` | `--user` is required, `--base-url` |
-| `supermemory` | `SUPERMEMORY_API_KEY` | `--base-url` |
+| `supermemory` | `SUPERMEMORY_API_KEY` | `--source-container` is required, `--base-url` |
 | `letta` | `LETTA_API_KEY`, `LETTA_BASE_URL` | Imports core and archival memory |
 
 ## Safe Operating Flow
@@ -72,14 +76,39 @@ getmnemo-migrate from raw-json \
 3. Import into a customer-specific container with conservative concurrency.
 4. Keep the printed migration job ID.
 5. Run `status <jobId>` or `reconcile <jobId>` to obtain the final completion report.
-6. Validate retrieval against a small set of customer-approved questions before connecting an agent.
+6. Retry isolated write failures with `retry-failed <jobId>`.
+7. Validate retrieval against a small set of customer-approved questions before connecting an agent.
 
 ```bash
 getmnemo-migrate status
 getmnemo-migrate cancel mig_...
 getmnemo-migrate resume mig_...
 getmnemo-migrate reconcile mig_...
+getmnemo-migrate retry-failed mig_...
 ```
+
+Use `--json` with planning, imports, resume, retry, reconciliation, status, and cancellation when another system needs to consume the report.
+
+Create a verification file after agreeing expected answers with the customer:
+
+```json
+[
+  {
+    "question": "What is the current support response time?",
+    "expect": ["two business hours"],
+    "searchMode": "hybrid",
+    "limit": 10
+  }
+]
+```
+
+Then run retrieval acceptance against the same isolated container:
+
+```bash
+getmnemo-migrate verify mig_... --questions ./acceptance-questions.json --json
+```
+
+The command exits non-zero when an expected phrase is missing. For an import that mapped records to several containers, pass `--container` to verify one customer boundary at a time.
 
 Cancellation pauses after the current bounded batch. Resume skips successful source records and retries unresolved ones. Mnemo custom IDs and idempotency keys also protect against duplicate writes if local state is lost.
 
@@ -89,6 +118,9 @@ Job state, processed IDs, remote job IDs, and failure journals are stored under 
 
 - Concurrency is capped at 25 even if a larger value is requested.
 - HTTP 429 and server/network failures retry up to five times with backoff.
+- Malformed JSONL rows are journaled while valid rows continue.
+- Failed writes can be retried in a new job without replaying successful records.
+- Bulk requests contain at most 50 documents and stay below a conservative request-size ceiling.
 - Documents larger than the API limit are split deterministically near line boundaries.
 - Atomic memories longer than the memory endpoint limit are split with part metadata.
 - JSON arrays are capped at 50 MB to avoid loading unbounded files into memory; JSONL and CSV stream.
