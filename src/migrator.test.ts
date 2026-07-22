@@ -109,6 +109,21 @@ describe("migrate", () => {
     expect(job.remotePending).toBe(3);
   });
 
+  it("routes mapped records to their own destination containers", async () => {
+    const writer = new MockWriter();
+    const records: SourceRecord[] = [
+      { sourceId: "1", content: "First", containerTag: "customer:one" },
+      { sourceId: "2", content: "Second", containerTag: "customer:two" },
+    ];
+
+    await migrate(new MockAdapter(records), writer, options("memory"));
+
+    expect(writer.calls.map((call) => call.options.containerTag)).toEqual([
+      "customer:one",
+      "customer:two",
+    ]);
+  });
+
   it("resumes by retrying only unresolved records", async () => {
     const firstWriter = new MockWriter();
     firstWriter.failIds.add("2");

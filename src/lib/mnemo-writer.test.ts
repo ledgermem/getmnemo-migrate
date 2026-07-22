@@ -51,6 +51,79 @@ describe("MnemoWriter", () => {
     expect(result.remoteJobIds).toEqual(["job_1"]);
   });
 
+  it("writes small documents through the batch endpoint", async () => {
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        requests.push({ url: String(url), init });
+        return new Response(
+          JSON.stringify({
+            success: 2,
+            failed: 0,
+            results: [
+              { index: 0, status: "accepted", jobId: "job_1", reused: false },
+              { index: 1, status: "accepted", jobId: "job_2", reused: true },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+    const writer = new MnemoWriter({ apiKey: "key", workspaceId: "workspace", apiUrl: "https://api.test" });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "First" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "2", content: "Second" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:two" },
+      },
+    ]);
+    const body = JSON.parse(String(requests[0]?.init?.body)) as { documents: unknown[] };
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.url).toBe("https://api.test/v1/documents/batch");
+    expect(body.documents).toHaveLength(2);
+    expect(results).toEqual([
+      { reused: false, remoteJobIds: ["job_1"] },
+      { reused: true, remoteJobIds: ["job_2"] },
+    ]);
+  });
+
+  it("falls back to individual writes when the batch endpoint is unavailable", async () => {
+    const paths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string | URL | Request) => {
+        const path = new URL(String(url)).pathname;
+        paths.push(path);
+        if (path === "/v1/documents/batch") return new Response("not found", { status: 404 });
+        return new Response(JSON.stringify({ jobId: `job_${paths.length}`, reused: false }), {
+          status: 202,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const writer = new MnemoWriter({ apiKey: "key", workspaceId: "workspace", apiUrl: "https://api.test" });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "First" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "2", content: "Second" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:two" },
+      },
+    ]);
+
+    expect(paths).toEqual(["/v1/documents/batch", "/v1/documents", "/v1/documents"]);
+    expect(results.every((result) => result instanceof Error)).toBe(false);
+  });
+
   it("retries rate limits and preserves the same request body", async () => {
     const bodies: string[] = [];
     const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
