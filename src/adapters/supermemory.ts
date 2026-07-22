@@ -2,17 +2,23 @@ import { Adapter, AdapterConfig, SourceRecord } from "./base.js";
 
 interface SuperMemoryItem {
   id?: string;
-  content?: string;
-  text?: string;
-  type?: string;
+  memory?: string;
   metadata?: Record<string, unknown>;
   createdAt?: string;
+  updatedAt?: string;
+  version?: number;
+  isLatest?: boolean;
+  isForgotten?: boolean;
 }
 
 interface SuperMemoryPage {
-  results?: SuperMemoryItem[];
-  total?: number;
-  nextCursor?: string | null;
+  memoryEntries?: SuperMemoryItem[];
+  pagination?: {
+    currentPage?: number;
+    totalPages?: number;
+    totalItems?: number;
+    limit?: number;
+  };
 }
 
 const DEFAULT_BASE_URL = "https://api.supermemory.ai";
@@ -30,16 +36,26 @@ export class SupermemoryAdapter extends Adapter {
     if (!key) {
       throw new Error("SUPERMEMORY_API_KEY is required for the supermemory adapter");
     }
+    if (!cfg.sourceContainers?.length) {
+      throw new Error("--source-container is required for the supermemory adapter");
+    }
     this.apiKey = key;
     this.baseUrl = (cfg.baseUrl ?? DEFAULT_BASE_URL).replace(/\/$/, "");
   }
 
-  private async request(path: string): Promise<SuperMemoryPage> {
-    const res = await fetch(new URL(path, this.baseUrl + "/"), {
+  private async request(page: number, limit: number): Promise<SuperMemoryPage> {
+    const res = await fetch(new URL("/v4/memories/list", this.baseUrl + "/"), {
+      method: "POST",
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
         Accept: "application/json",
+        "Content-Type": "application/json",
       },
+      body: JSON.stringify({
+        containerTags: this.cfg.sourceContainers,
+        limit,
+        page,
+      }),
     });
     if (!res.ok) {
       throw new Error(`supermemory request failed: ${res.status} ${res.statusText}`);
@@ -48,31 +64,35 @@ export class SupermemoryAdapter extends Adapter {
   }
 
   async count(): Promise<number | null> {
-    const page = await this.request("/v3/memories?limit=1");
-    return typeof page.total === "number" ? page.total : null;
+    const page = await this.request(1, 1);
+    return page.pagination?.totalItems ?? null;
   }
 
   async *iterate(): AsyncIterable<SourceRecord> {
     const pageSize = this.cfg.pageSize ?? 100;
-    let cursor: string | null = null;
+    let pageNumber = 1;
+    let totalPages = 1;
     do {
-      const path = `/v3/memories?limit=${pageSize}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-      const page = await this.request(path);
-      for (const item of page.results ?? []) {
-        const content = item.content ?? item.text;
+      const page = await this.request(pageNumber, pageSize);
+      for (const item of page.memoryEntries ?? []) {
+        const content = item.memory;
         if (!content) continue;
         yield {
           sourceId: item.id,
           content,
           metadata: {
             source: "supermemory",
-            ...(item.type ? { type: item.type } : {}),
             ...(item.createdAt ? { sourceCreatedAt: item.createdAt } : {}),
+            ...(item.updatedAt ? { sourceUpdatedAt: item.updatedAt } : {}),
+            ...(item.version !== undefined ? { sourceVersion: item.version } : {}),
+            ...(item.isLatest !== undefined ? { sourceIsLatest: item.isLatest } : {}),
+            ...(item.isForgotten !== undefined ? { sourceIsForgotten: item.isForgotten } : {}),
             ...(item.metadata ?? {}),
           },
         };
       }
-      cursor = page.nextCursor ?? null;
-    } while (cursor);
+      totalPages = page.pagination?.totalPages ?? pageNumber;
+      pageNumber += 1;
+    } while (pageNumber <= totalPages);
   }
 }

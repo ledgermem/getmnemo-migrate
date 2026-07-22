@@ -44,9 +44,17 @@ export function recordFromObject(
 
   const id = pluck(input, map.id!);
   const contentType = map.contentType ? pluck(input, map.contentType) : undefined;
+  const container = map.container ? pluck(input, map.container) : undefined;
   const metadata: Record<string, unknown> = { ...baseMetadata };
   for (const [target, source] of Object.entries(map)) {
-    if (target === "content" || target === "id" || target === "contentType") continue;
+    if (
+      target === "content" ||
+      target === "id" ||
+      target === "contentType" ||
+      target === "container"
+    ) {
+      continue;
+    }
     const value = pluck(input, source);
     if (value !== undefined) metadata[target] = value;
   }
@@ -56,5 +64,9 @@ export function recordFromObject(
     content,
     metadata,
     contentType: typeof contentType === "string" ? contentType : undefined,
+    containerTag:
+      typeof container === "string" || typeof container === "number"
+        ? String(container)
+        : undefined,
   };
 }

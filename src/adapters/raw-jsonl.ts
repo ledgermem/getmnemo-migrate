@@ -40,7 +40,11 @@ export class RawJsonlAdapter extends Adapter {
       try {
         parsed = JSON.parse(trimmed) as Record<string, unknown>;
       } catch (err) {
-        throw new Error(`Invalid JSON on line ${lineNo} of ${this.filePath}: ${(err as Error).message}`);
+        await this.reportIssue({
+          sourceId: `line:${lineNo}`,
+          error: `Invalid JSON on line ${lineNo} of ${this.filePath}: ${(err as Error).message}`,
+        });
+        continue;
       }
       const record = recordFromObject(parsed, this.map, {
         source: "raw-jsonl",
