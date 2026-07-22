@@ -29,6 +29,7 @@ const DEFAULT_BASE_URL = "https://api.getzep.com";
 
 export class ZepAdapter extends Adapter {
   readonly name = "zep";
+  readonly defaultLane = "memory" as const;
 
   private apiKey: string;
   private baseUrl: string;
@@ -75,20 +76,20 @@ export class ZepAdapter extends Adapter {
 
     let sessionCursor: string | null = null;
     do {
-      const sessionsPath = `/api/v2/users/${encodeURIComponent(userId)}/sessions?limit=${pageSize}${
+      const sessionsPath: string = `/api/v2/users/${encodeURIComponent(userId)}/sessions?limit=${pageSize}${
         sessionCursor ? `&cursor=${encodeURIComponent(sessionCursor)}` : ""
       }`;
-      const sessionsPage = await this.request<ZepSessionsPage>(sessionsPath);
+      const sessionsPage: ZepSessionsPage = await this.request<ZepSessionsPage>(sessionsPath);
       const sessions = sessionsPage.sessions ?? [];
       for (const session of sessions) {
         const sid = session.session_id;
         if (!sid) continue;
         let msgCursor: string | null = null;
         do {
-          const path = `/api/v2/sessions/${encodeURIComponent(sid)}/messages?limit=${pageSize}${
+          const path: string = `/api/v2/sessions/${encodeURIComponent(sid)}/messages?limit=${pageSize}${
             msgCursor ? `&cursor=${encodeURIComponent(msgCursor)}` : ""
           }`;
-          const messagesPage = await this.request<ZepMessagesPage>(path);
+          const messagesPage: ZepMessagesPage = await this.request<ZepMessagesPage>(path);
           for (const msg of messagesPage.messages ?? []) {
             if (!msg.content) continue;
             yield {

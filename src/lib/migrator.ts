@@ -1,20 +1,28 @@
-import pLimit from "p-limit";
-import { Adapter, SourceRecord } from "../adapters/index.js";
-import { JobState, newJobId, writeJob, readJob, acquireSourceLock } from "./jobs.js";
-
-export interface MemoryWriter {
-  add(content: string, opts?: { metadata?: Record<string, unknown> }): Promise<unknown>;
-}
+import type { Adapter, AdapterConfig, ImportLane, SourceRecord } from "../adapters/index.js";
+import {
+  acquireSourceLock,
+  appendFailure,
+  appendProcessedId,
+  appendRemoteJob,
+  cancellationRequested,
+  clearCancellation,
+  loadProcessedIds,
+  loadRemoteJobs,
+  newJobId,
+  readJob,
+  writeJob,
+  type JobState,
+} from "./jobs.js";
+import type { DestinationWriter } from "./mnemo-writer.js";
+import { sourceIdentity } from "./mnemo-writer.js";
 
 export interface MigrateOptions {
   concurrency?: number;
   resumeJobId?: string;
-  /** Called after every successful write or failure. */
-  onProgress?: (state: { written: number; failed: number; total: number | null }) => void;
-  /** Dry-run: count + sample, no writes. */
-  plan?: boolean;
-  /** Sample size when planning. */
-  planSampleSize?: number;
+  lane: ImportLane;
+  containerTag: string;
+  adapterConfig: AdapterConfig;
+  onProgress?: (state: { written: number; reused: number; failed: number; total: number | null }) => void;
 }
 
 export interface PlanResult {
@@ -22,97 +30,204 @@ export interface PlanResult {
   sample: SourceRecord[];
 }
 
+type RecordOutcome =
+  | { kind: "success"; sourceId: string; reused: boolean; remoteJobIds: string[] }
+  | { kind: "failure"; sourceId: string; error: string };
+
 export async function planMigration(adapter: Adapter, sampleSize = 5): Promise<PlanResult> {
   const total = await adapter.count();
   const sample: SourceRecord[] = [];
-  for await (const rec of adapter.iterate()) {
-    sample.push(rec);
+  for await (const record of adapter.iterate()) {
+    sample.push(record);
     if (sample.length >= sampleSize) break;
   }
   return { total, sample };
 }
 
+async function processBatch(
+  records: SourceRecord[],
+  adapter: Adapter,
+  writer: DestinationWriter,
+  options: MigrateOptions,
+): Promise<RecordOutcome[]> {
+  return Promise.all(
+    records.map(async (record): Promise<RecordOutcome> => {
+      const sourceId = sourceIdentity(record);
+      try {
+        const result = await writer.write(record, {
+          lane: options.lane,
+          source: adapter.name,
+          containerTag: options.containerTag,
+        });
+        return { kind: "success", sourceId, ...result };
+      } catch (error) {
+        return {
+          kind: "failure",
+          sourceId,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }),
+  );
+}
+
+function newState(adapter: Adapter, options: MigrateOptions, total: number | null): JobState {
+  return {
+    id: newJobId(),
+    source: adapter.name,
+    lane: options.lane,
+    containerTag: options.containerTag,
+    adapterConfig: options.adapterConfig,
+    status: "running",
+    startedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    total,
+    written: 0,
+    reused: 0,
+    failed: 0,
+    remoteCompleted: 0,
+    remoteFailed: 0,
+    remotePending: 0,
+  };
+}
+
 export async function migrate(
   adapter: Adapter,
-  writer: MemoryWriter,
-  opts: MigrateOptions = {},
+  writer: DestinationWriter,
+  options: MigrateOptions,
 ): Promise<JobState> {
-  const concurrency = Math.max(1, opts.concurrency ?? 5);
+  const requestedConcurrency = options.concurrency ?? 5;
+  const concurrency = Number.isFinite(requestedConcurrency)
+    ? Math.max(1, Math.min(25, Math.floor(requestedConcurrency)))
+    : 5;
+  let state = options.resumeJobId
+    ? await readJob(options.resumeJobId)
+    : newState(adapter, options, await adapter.count());
 
-  // Hold an exclusive per-source lock for the lifetime of the run so two
-  // operators can't kick off concurrent migrations against the same
-  // provider and create duplicate memories.
-  const releaseLock = await acquireSourceLock(adapter.name);
-
-  let state: JobState;
-  if (opts.resumeJobId) {
-    state = await readJob(opts.resumeJobId);
+  if (options.resumeJobId) {
+    if (state.source !== adapter.name) throw new Error("resume source does not match the original job");
+    if (state.lane !== options.lane) throw new Error("resume lane does not match the original job");
+    if (state.containerTag !== options.containerTag) {
+      throw new Error("resume container does not match the original job");
+    }
     state.status = "running";
-  } else {
-    state = {
-      id: newJobId(),
-      source: adapter.name,
-      status: "running",
-      startedAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      total: await adapter.count(),
-      written: 0,
-      failed: 0,
-      processedIds: [],
-    };
+    state.finishedAt = undefined;
+    state.failed = 0;
+    state.lastError = undefined;
   }
+
+  const lockKey = [adapter.name, options.containerTag, options.adapterConfig.file ?? "remote"].join(":");
+  const releaseLock = await acquireSourceLock(lockKey);
+  await clearCancellation(state.id);
   await writeJob(state);
 
-  const seen = new Set(state.processedIds);
-  const limit = pLimit(concurrency);
-  const inflight: Promise<void>[] = [];
-  let lastFlushAt = Date.now();
+  const seen = await loadProcessedIds(state.id, state.processedIds ?? []);
+  let batch: SourceRecord[] = [];
 
-  const flush = async (): Promise<void> => {
-    if (Date.now() - lastFlushAt < 500) return;
-    lastFlushAt = Date.now();
+  const commitBatch = async (): Promise<void> => {
+    if (batch.length === 0) return;
+    const outcomes = await processBatch(batch, adapter, writer, options);
+    batch = [];
+    for (const outcome of outcomes) {
+      if (outcome.kind === "success") {
+        state.written += 1;
+        if (outcome.reused) state.reused += 1;
+        seen.add(outcome.sourceId);
+        await appendProcessedId(state.id, outcome.sourceId);
+        for (const remoteJobId of outcome.remoteJobIds) {
+          await appendRemoteJob(state.id, remoteJobId);
+          state.remotePending += 1;
+        }
+      } else {
+        state.failed += 1;
+        state.lastError = outcome.error;
+        await appendFailure(state.id, {
+          sourceId: outcome.sourceId,
+          error: outcome.error,
+          occurredAt: new Date().toISOString(),
+        });
+      }
+      options.onProgress?.({
+        written: state.written,
+        reused: state.reused,
+        failed: state.failed,
+        total: state.total ?? null,
+      });
+    }
     await writeJob(state);
   };
 
   try {
-    for await (const rec of adapter.iterate()) {
-      if (rec.sourceId && seen.has(rec.sourceId)) continue;
-      const task = limit(async () => {
-        try {
-          await writer.add(rec.content, { metadata: rec.metadata ?? {} });
-          state.written += 1;
-          if (rec.sourceId) {
-            state.processedIds.push(rec.sourceId);
-            seen.add(rec.sourceId);
-          }
-        } catch (err) {
-          state.failed += 1;
-          state.lastError = err instanceof Error ? err.message : String(err);
-        } finally {
-          opts.onProgress?.({ written: state.written, failed: state.failed, total: state.total ?? null });
-          await flush();
-        }
-      });
-      inflight.push(task);
+    for await (const record of adapter.iterate()) {
+      if (await cancellationRequested(state.id)) {
+        await commitBatch();
+        state.status = "paused";
+        await writeJob(state);
+        return state;
+      }
+      const id = sourceIdentity(record);
+      if (seen.has(id)) continue;
+      batch.push(record);
+      if (batch.length >= concurrency) await commitBatch();
     }
-    await Promise.all(inflight);
-    state.status = "completed";
+    await commitBatch();
+    state.status = options.lane === "document" ? "submitted" : state.failed > 0 ? "completed_with_errors" : "completed";
     state.finishedAt = new Date().toISOString();
-  } catch (err) {
-    // Wait for in-flight writes to finish before persisting the final
-    // state — otherwise a successful write that lands AFTER the failure
-    // checkpoint won't appear in `processedIds`, and a `--resume` run will
-    // re-import the same record and create a duplicate memory.
-    await Promise.allSettled(inflight);
+    await writeJob(state);
+    return state;
+  } catch (error) {
     state.status = "failed";
     state.finishedAt = new Date().toISOString();
-    state.lastError = err instanceof Error ? err.message : String(err);
+    state.lastError = error instanceof Error ? error.message : String(error);
     await writeJob(state);
+    throw error;
+  } finally {
     await releaseLock();
-    throw err;
+  }
+}
+
+export async function reconcileMigration(
+  writer: DestinationWriter,
+  input: JobState,
+  timeoutMs: number,
+): Promise<JobState> {
+  const state = { ...input };
+  const pending = new Set(await loadRemoteJobs(state.id));
+  const deadline = Date.now() + timeoutMs;
+  let completed = 0;
+  let failed = 0;
+
+  while (pending.size > 0 && Date.now() < deadline) {
+    const ids = [...pending];
+    for (let offset = 0; offset < ids.length; offset += 50) {
+      const jobs = await writer.getJobs(ids.slice(offset, offset + 50));
+      for (const job of jobs) {
+        if (job.status === "completed") {
+          pending.delete(job.id);
+          completed += 1;
+        } else if (job.status === "failed") {
+          pending.delete(job.id);
+          failed += 1;
+          state.lastError = job.error?.message ?? `ingestion job ${job.id} failed`;
+        }
+      }
+    }
+    state.remoteCompleted = completed;
+    state.remoteFailed = failed;
+    state.remotePending = pending.size;
+    await writeJob(state);
+    if (pending.size > 0) await new Promise((resolve) => setTimeout(resolve, 2_000));
   }
 
+  state.remoteCompleted = completed;
+  state.remoteFailed = failed;
+  state.remotePending = pending.size;
+  if (pending.size === 0) {
+    state.status = state.failed + failed > 0 ? "completed_with_errors" : "completed";
+    state.finishedAt = new Date().toISOString();
+  } else {
+    state.status = "submitted";
+  }
   await writeJob(state);
-  await releaseLock();
   return state;
 }

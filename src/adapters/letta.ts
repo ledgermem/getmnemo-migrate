@@ -23,6 +23,7 @@ interface LettaAgent {
 
 export class LettaAdapter extends Adapter {
   readonly name = "letta";
+  readonly defaultLane = "memory" as const;
 
   private apiKey: string;
   private baseUrl: string;
