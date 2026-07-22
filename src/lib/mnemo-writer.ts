@@ -289,6 +289,23 @@ export class MnemoWriter implements DestinationWriter {
     );
     return response.items;
   }
+
+  async search(
+    question: string,
+    containerTag: string,
+    options: { limit?: number; searchMode?: "hybrid" | "memories" | "documents" } = {},
+  ): Promise<unknown> {
+    return this.request("/v1/search", {
+      method: "POST",
+      body: JSON.stringify({
+        q: question,
+        containerTags: [containerTag],
+        searchMode: options.searchMode ?? "hybrid",
+        limit: options.limit ?? 10,
+        includeSources: true,
+      }),
+    });
+  }
 }
 
 export { splitDocument };

@@ -32,12 +32,14 @@ export interface JobState {
   /** Backward compatibility with jobs written by 0.1.0. */
   processedIds?: string[];
   lastError?: string;
+  retryOf?: string;
 }
 
 export interface FailedRecord {
   sourceId: string;
   error: string;
   occurredAt: string;
+  kind?: "source" | "write";
 }
 
 function resolveJobsDir(): string {
@@ -109,6 +111,19 @@ export async function loadRemoteJobs(jobId: string): Promise<string[]> {
 
 export async function appendFailure(jobId: string, failure: FailedRecord): Promise<void> {
   await appendLine(artifactPath(jobId, "failures.jsonl"), JSON.stringify(failure));
+}
+
+export async function loadFailures(jobId: string): Promise<FailedRecord[]> {
+  try {
+    const raw = await fs.readFile(artifactPath(jobId, "failures.jsonl"), "utf8");
+    return raw
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as FailedRecord);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
 }
 
 export async function requestCancellation(jobId: string): Promise<void> {

@@ -22,6 +22,8 @@ export interface MigrateOptions {
   lane: ImportLane;
   containerTag: string;
   adapterConfig: AdapterConfig;
+  includeSourceIds?: Set<string>;
+  retryOf?: string;
   onProgress?: (state: { written: number; reused: number; failed: number; total: number | null }) => void;
 }
 
@@ -106,6 +108,7 @@ function newState(adapter: Adapter, options: MigrateOptions, total: number | nul
     remoteCompleted: 0,
     remoteFailed: 0,
     remotePending: 0,
+    ...(options.retryOf ? { retryOf: options.retryOf } : {}),
   };
 }
 
@@ -139,6 +142,22 @@ export async function migrate(
   await clearCancellation(state.id);
   await writeJob(state);
 
+  adapter.setIssueHandler(async (issue) => {
+    state.failed += 1;
+    state.lastError = issue.error;
+    await appendFailure(state.id, {
+      ...issue,
+      kind: "source",
+      occurredAt: new Date().toISOString(),
+    });
+    options.onProgress?.({
+      written: state.written,
+      reused: state.reused,
+      failed: state.failed,
+      total: state.total ?? null,
+    });
+  });
+
   const seen = await loadProcessedIds(state.id, state.processedIds ?? []);
   let batch: SourceRecord[] = [];
 
@@ -162,6 +181,7 @@ export async function migrate(
         await appendFailure(state.id, {
           sourceId: outcome.sourceId,
           error: outcome.error,
+          kind: "write",
           occurredAt: new Date().toISOString(),
         });
       }
@@ -184,6 +204,7 @@ export async function migrate(
         return state;
       }
       const id = sourceIdentity(record);
+      if (options.includeSourceIds && !options.includeSourceIds.has(id)) continue;
       if (seen.has(id)) continue;
       batch.push(record);
       if (batch.length >= concurrency) await commitBatch();
