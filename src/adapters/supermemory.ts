@@ -19,6 +19,7 @@ const DEFAULT_BASE_URL = "https://api.supermemory.ai";
 
 export class SupermemoryAdapter extends Adapter {
   readonly name = "supermemory";
+  readonly defaultLane = "memory" as const;
 
   private apiKey: string;
   private baseUrl: string;

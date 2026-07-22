@@ -1,101 +1,159 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Adapter, SourceRecord } from "./adapters/base.js";
-import { migrate, planMigration } from "./lib/migrator.js";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Adapter, type SourceRecord } from "./adapters/base.js";
+import { listJobs, requestCancellation } from "./lib/jobs.js";
+import { migrate, planMigration, reconcileMigration } from "./lib/migrator.js";
+import type {
+  DestinationWriter,
+  RemoteJob,
+  WriteOptions,
+  WriteResult,
+} from "./lib/mnemo-writer.js";
 
 class MockAdapter extends Adapter {
   readonly name = "mock";
-  private records: SourceRecord[];
+  readonly defaultLane = "document" as const;
 
-  constructor(records: SourceRecord[]) {
-    super({});
-    this.records = records;
+  constructor(private readonly records: SourceRecord[]) {
+    super({ file: "fixture.jsonl" });
   }
 
-  async count(): Promise<number | null> {
+  async count(): Promise<number> {
     return this.records.length;
   }
 
   async *iterate(): AsyncIterable<SourceRecord> {
-    for (const r of this.records) yield r;
+    for (const record of this.records) yield record;
   }
 }
 
-class MockWriter {
-  public calls: Array<{ content: string; metadata?: Record<string, unknown> }> = [];
-  failOnce = false;
-  async add(content: string, opts?: { metadata?: Record<string, unknown> }): Promise<unknown> {
-    if (this.failOnce) {
-      this.failOnce = false;
-      throw new Error("transient");
+class MockWriter implements DestinationWriter {
+  readonly calls: Array<{ record: SourceRecord; options: WriteOptions }> = [];
+  readonly remoteJobs = new Map<string, RemoteJob>();
+  active = 0;
+  maxActive = 0;
+  failIds = new Set<string>();
+  onWrite?: () => Promise<void>;
+
+  async write(record: SourceRecord, options: WriteOptions): Promise<WriteResult> {
+    this.active += 1;
+    this.maxActive = Math.max(this.maxActive, this.active);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      if (this.failIds.has(record.sourceId ?? "")) throw new Error("write failed");
+      this.calls.push({ record, options });
+      await this.onWrite?.();
+      return {
+        reused: record.sourceId === "2",
+        remoteJobIds: options.lane === "document" ? [`job_${record.sourceId}`] : [],
+      };
+    } finally {
+      this.active -= 1;
     }
-    this.calls.push({ content, metadata: opts?.metadata });
-    return { id: `mem_${this.calls.length}` };
+  }
+
+  async getJobs(ids: string[]): Promise<RemoteJob[]> {
+    return ids.map((id) => this.remoteJobs.get(id) ?? { id, status: "pending" });
   }
 }
 
-const FIXTURE_RECORDS: SourceRecord[] = [
+const RECORDS: SourceRecord[] = [
   { sourceId: "1", content: "first memory", metadata: { tag: "a" } },
   { sourceId: "2", content: "second memory", metadata: { tag: "b" } },
   { sourceId: "3", content: "third memory", metadata: { tag: "c" } },
 ];
 
+function options(lane: "memory" | "document" = "document") {
+  return {
+    concurrency: 2,
+    lane,
+    containerTag: "customer-import",
+    adapterConfig: { file: "fixture.jsonl" },
+  };
+}
+
+let testDirectory: string;
+
+beforeEach(async () => {
+  testDirectory = await fs.mkdtemp(join(tmpdir(), "getmnemo-migrate-"));
+  process.env.GETMNEMO_MIGRATION_DIR = testDirectory;
+});
+
+afterEach(async () => {
+  delete process.env.GETMNEMO_MIGRATION_DIR;
+  await fs.rm(testDirectory, { recursive: true, force: true });
+});
+
 describe("planMigration", () => {
-  it("returns total + sample without writing", async () => {
-    const adapter = new MockAdapter(FIXTURE_RECORDS);
-    const plan = await planMigration(adapter, 2);
+  it("returns the total and sample without writing", async () => {
+    const plan = await planMigration(new MockAdapter(RECORDS), 2);
     expect(plan.total).toBe(3);
-    expect(plan.sample).toHaveLength(2);
-    expect(plan.sample[0]?.content).toBe("first memory");
+    expect(plan.sample.map((record) => record.content)).toEqual(["first memory", "second memory"]);
   });
 });
 
 describe("migrate", () => {
-  beforeEach(async () => {
-    await fs.rm(join(homedir(), ".getmnemo", "migrations"), { recursive: true, force: true });
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it("writes every record to the writer with concurrency", async () => {
-    const adapter = new MockAdapter(FIXTURE_RECORDS);
+  it("keeps concurrency bounded and preserves record context", async () => {
     const writer = new MockWriter();
-    const progress: Array<{ written: number; failed: number }> = [];
-    const job = await migrate(adapter, writer, {
-      concurrency: 2,
-      onProgress: (p) => progress.push({ written: p.written, failed: p.failed }),
-    });
+    const job = await migrate(new MockAdapter(RECORDS), writer, options());
 
+    expect(writer.maxActive).toBe(2);
     expect(writer.calls).toHaveLength(3);
-    expect(writer.calls.map((c) => c.content).sort()).toEqual([
-      "first memory",
-      "second memory",
-      "third memory",
-    ]);
-    expect(job.status).toBe("completed");
+    expect(writer.calls[0]?.options.containerTag).toBe("customer-import");
+    expect(writer.calls.find((call) => call.record.sourceId === "1")?.record.metadata).toEqual({ tag: "a" });
+    expect(job.status).toBe("submitted");
     expect(job.written).toBe(3);
-    expect(job.failed).toBe(0);
-    expect(progress.length).toBeGreaterThan(0);
+    expect(job.reused).toBe(1);
+    expect(job.remotePending).toBe(3);
   });
 
-  it("counts failures without aborting the run", async () => {
-    const adapter = new MockAdapter(FIXTURE_RECORDS);
-    const writer = new MockWriter();
-    writer.failOnce = true;
-    const job = await migrate(adapter, writer, { concurrency: 1 });
-    expect(job.failed).toBe(1);
-    expect(job.written).toBe(2);
-    expect(job.status).toBe("completed");
+  it("resumes by retrying only unresolved records", async () => {
+    const firstWriter = new MockWriter();
+    firstWriter.failIds.add("2");
+    const first = await migrate(new MockAdapter(RECORDS), firstWriter, options("memory"));
+    expect(first.status).toBe("completed_with_errors");
+    expect(first.failed).toBe(1);
+
+    const resumedWriter = new MockWriter();
+    const resumed = await migrate(new MockAdapter(RECORDS), resumedWriter, {
+      ...options("memory"),
+      resumeJobId: first.id,
+    });
+    expect(resumedWriter.calls.map((call) => call.record.sourceId)).toEqual(["2"]);
+    expect(resumed.status).toBe("completed");
+    expect(resumed.written).toBe(3);
+    expect(resumed.failed).toBe(0);
   });
 
-  it("preserves metadata on writes", async () => {
-    const adapter = new MockAdapter([FIXTURE_RECORDS[0]!]);
+  it("pauses after the current bounded batch when cancellation is requested", async () => {
     const writer = new MockWriter();
-    await migrate(adapter, writer, { concurrency: 1 });
-    expect(writer.calls[0]?.metadata).toEqual({ tag: "a" });
+    let requested = false;
+    writer.onWrite = async () => {
+      if (requested) return;
+      requested = true;
+      const [job] = await listJobs();
+      if (!job) throw new Error("migration job was not persisted");
+      await requestCancellation(job.id);
+    };
+
+    const job = await migrate(new MockAdapter(RECORDS), writer, { ...options(), concurrency: 1 });
+    expect(job.status).toBe("paused");
+    expect(job.written).toBe(1);
+  });
+
+  it("reconciles every submitted remote job into a final report", async () => {
+    const writer = new MockWriter();
+    const submitted = await migrate(new MockAdapter(RECORDS), writer, options());
+    writer.remoteJobs.set("job_1", { id: "job_1", status: "completed" });
+    writer.remoteJobs.set("job_2", { id: "job_2", status: "failed", error: { message: "bad input" } });
+    writer.remoteJobs.set("job_3", { id: "job_3", status: "completed" });
+
+    const reconciled = await reconcileMigration(writer, submitted, 100);
+    expect(reconciled.status).toBe("completed_with_errors");
+    expect(reconciled.remoteCompleted).toBe(2);
+    expect(reconciled.remoteFailed).toBe(1);
+    expect(reconciled.remotePending).toBe(0);
   });
 });

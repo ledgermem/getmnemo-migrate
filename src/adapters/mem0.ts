@@ -20,6 +20,7 @@ const DEFAULT_BASE_URL = "https://api.mem0.ai";
 
 export class Mem0Adapter extends Adapter {
   readonly name = "mem0";
+  readonly defaultLane = "memory" as const;
 
   private apiKey: string;
   private baseUrl: string;

@@ -1,12 +1,23 @@
 #!/usr/bin/env node
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import cliProgress from "cli-progress";
 import kleur from "kleur";
 import ora from "ora";
-import { Mnemo } from "@mnemo/memory";
-import { ADAPTER_NAMES, AdapterConfig, createAdapter } from "./adapters/index.js";
-import { migrate, planMigration } from "./lib/migrator.js";
-import { listJobs, readJob, writeJob } from "./lib/jobs.js";
+import {
+  ADAPTER_NAMES,
+  createAdapter,
+  type AdapterConfig,
+  type ImportLane,
+} from "./adapters/index.js";
+import {
+  listJobs,
+  readJob,
+  requestCancellation,
+  writeJob,
+  type JobState,
+} from "./lib/jobs.js";
+import { migrate, planMigration, reconcileMigration } from "./lib/migrator.js";
+import { MnemoWriter } from "./lib/mnemo-writer.js";
 
 const VERSION = "0.1.0";
 
@@ -18,192 +29,252 @@ interface CommonAdapterOpts {
   pageSize?: string;
 }
 
+interface RunOpts extends CommonAdapterOpts {
+  concurrency?: string;
+  lane?: string;
+  container?: string;
+  wait: boolean;
+  waitTimeout?: string;
+}
+
+function parsePositiveInt(value: string | undefined, fallback: number, name: string): number {
+  if (value === undefined) return fallback;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) throw new Error(`${name} must be a positive integer`);
+  return parsed;
+}
+
 function buildAdapterConfig(opts: CommonAdapterOpts): AdapterConfig {
   return {
-    file: opts.file,
-    map: opts.map,
-    user: opts.user,
-    baseUrl: opts.baseUrl,
-    pageSize: opts.pageSize ? Number.parseInt(opts.pageSize, 10) : undefined,
+    ...(opts.file !== undefined ? { file: opts.file } : {}),
+    ...(opts.map !== undefined ? { map: opts.map } : {}),
+    ...(opts.user !== undefined ? { user: opts.user } : {}),
+    ...(opts.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
+    ...(opts.pageSize !== undefined
+      ? { pageSize: parsePositiveInt(opts.pageSize, 100, "--page-size") }
+      : {}),
   };
 }
 
-function getMnemoClient(): Mnemo {
+function mergeAdapterConfig(saved: AdapterConfig, opts: CommonAdapterOpts): AdapterConfig {
+  return { ...saved, ...buildAdapterConfig(opts) };
+}
+
+function parseLane(value: string | undefined, fallback: ImportLane): ImportLane {
+  const lane = value ?? fallback;
+  if (lane !== "memory" && lane !== "document") {
+    throw new Error('--lane must be either "memory" or "document"');
+  }
+  return lane;
+}
+
+function requireContainer(value: string | undefined): string {
+  const container = value ?? process.env.GETMNEMO_CONTAINER_TAG;
+  if (!container) throw new Error("--container or GETMNEMO_CONTAINER_TAG is required");
+  return container;
+}
+
+function getWriter(): MnemoWriter {
   const apiKey = process.env.GETMNEMO_API_KEY;
   const workspaceId = process.env.GETMNEMO_WORKSPACE_ID;
-  const apiUrl = process.env.GETMNEMO_API_URL ?? "https://api.getmnemo.xyz";
   if (!apiKey || !workspaceId) {
-    throw new Error(
-      "GETMNEMO_API_KEY and GETMNEMO_WORKSPACE_ID must be set (run `getmnemo login` from @mnemo/cli or export them).",
-    );
+    throw new Error("GETMNEMO_API_KEY and GETMNEMO_WORKSPACE_ID must be set");
   }
-  return new Mnemo({ apiKey, workspaceId, apiUrl });
+  return new MnemoWriter({
+    apiKey,
+    workspaceId,
+    apiUrl: process.env.GETMNEMO_API_URL,
+  });
+}
+
+function addAdapterOptions(command: Command, includeDefaults: boolean): Command {
+  command
+    .option("--file <path>", "source file or directory")
+    .option("--map <spec>", "field mapping such as content=body,id=record_id")
+    .option("--user <id>", "source user id (required by some providers)")
+    .option("--base-url <url>", "override provider base URL")
+    .option(
+      "--page-size <n>",
+      "source page-size hint",
+      includeDefaults ? "100" : undefined,
+    );
+  return command;
+}
+
+function addRunOptions(command: Command, includeDefaults: boolean): Command {
+  addAdapterOptions(command, includeDefaults)
+    .option("--concurrency <n>", "maximum concurrent writes", includeDefaults ? "5" : undefined)
+    .option("--container <tag>", "destination container tag")
+    .addOption(new Option("--lane <lane>", "memory or document").choices(["memory", "document"]))
+    .option("--no-wait", "return after document jobs are accepted")
+    .option("--wait-timeout <seconds>", "maximum ingestion wait", includeDefaults ? "86400" : undefined);
+  return command;
+}
+
+function startProgress(source: string, total: number | null): cliProgress.SingleBar {
+  const bar = new cliProgress.SingleBar(
+    {
+      format: `${kleur.cyan("import")} ${source} |{bar}| {value}/{total} handled ({failed} failed) | ETA: {eta_formatted}`,
+      hideCursor: true,
+    },
+    cliProgress.Presets.shades_classic,
+  );
+  bar.start(total ?? 0, 0, { failed: 0 });
+  return bar;
+}
+
+function printSummary(state: JobState): void {
+  process.stdout.write(
+    `\n${kleur.green("✓")} job ${kleur.bold(state.id)}: ${state.status}\n` +
+      `  records written: ${state.written}\n` +
+      `  records reused:  ${state.reused}\n` +
+      `  write failures:  ${state.failed}\n` +
+      `  jobs completed:  ${state.remoteCompleted}\n` +
+      `  jobs failed:     ${state.remoteFailed}\n` +
+      `  jobs pending:    ${state.remotePending}\n`,
+  );
 }
 
 export function buildCli(): Command {
   const program = new Command();
-
   program
     .name("getmnemo-migrate")
-    .description(`${kleur.cyan("Mnemo migrate")} — import memories from external providers.`)
+    .description(`${kleur.cyan("Mnemo migrate")} — import external memories and customer exports.`)
     .version(VERSION, "-v, --version")
     .showHelpAfterError("(add --help for additional information)");
 
-  const fromCmd = program
-    .command("from <source>")
-    .description(`migrate memories from a source (${ADAPTER_NAMES.join(", ")})`)
-    .option("--concurrency <n>", "concurrent writes", "5")
-    .option("--file <path>", "JSONL file (raw-jsonl adapter)")
-    .option("--map <spec>", "field mapping like content=text,id=mem_id")
-    .option("--user <id>", "user id (zep, optional for mem0)")
-    .option("--base-url <url>", "override provider base URL")
-    .option("--page-size <n>", "page size hint", "100")
-    .action(async (source: string, opts: CommonAdapterOpts & { concurrency?: string }) => {
-      const adapter = createAdapter(source, buildAdapterConfig(opts));
-      const writer = getMnemoClient();
-      const concurrency = Number.parseInt(opts.concurrency ?? "5", 10);
-
-      const total = await adapter.count();
-      const bar = new cliProgress.SingleBar(
-        {
-          format: `${kleur.cyan("migrate")} ${source} |{bar}| {value}/{total} written ({failed} failed) | ETA: {eta_formatted}`,
-          hideCursor: true,
-        },
-        cliProgress.Presets.shades_classic,
-      );
-      bar.start(total ?? 0, 0, { failed: 0 });
-
-      const finalState = await migrate(adapter, writer, {
-        concurrency,
-        onProgress: (p) => {
-          if (p.total != null && bar.getTotal() !== p.total) bar.setTotal(p.total);
-          bar.update(p.written, { failed: p.failed });
-        },
-      });
-
-      bar.stop();
-      process.stdout.write(
-        `\n${kleur.green("✓")} job ${kleur.bold(finalState.id)}: ${finalState.written} written, ${finalState.failed} failed\n`,
-      );
+  const from = program.command("from <source>").description(`import from ${ADAPTER_NAMES.join(", ")}`);
+  addRunOptions(from, true).action(async (source: string, opts: RunOpts) => {
+    const adapterConfig = buildAdapterConfig(opts);
+    const adapter = createAdapter(source, adapterConfig);
+    const lane = parseLane(opts.lane, adapter.defaultLane);
+    const containerTag = requireContainer(opts.container);
+    const writer = getWriter();
+    const total = await adapter.count();
+    const bar = startProgress(source, total);
+    let state = await migrate(adapter, writer, {
+      concurrency: parsePositiveInt(opts.concurrency, 5, "--concurrency"),
+      lane,
+      containerTag,
+      adapterConfig,
+      onProgress: (progress) => {
+        if (progress.total !== null && bar.getTotal() !== progress.total) bar.setTotal(progress.total);
+        bar.update(progress.written + progress.failed, { failed: progress.failed });
+      },
     });
+    bar.stop();
+    if (lane === "document" && opts.wait && state.status !== "paused") {
+      state = await reconcileMigration(
+        writer,
+        state,
+        parsePositiveInt(opts.waitTimeout, 86_400, "--wait-timeout") * 1000,
+      );
+    }
+    printSummary(state);
+  });
 
-  const planCmd = program
-    .command("plan")
-    .description("preview a migration without writing");
-
-  planCmd
-    .command("from <source>")
-    .description("preview a migration plan from a source")
-    .option("--file <path>", "JSONL file (raw-jsonl adapter)")
-    .option("--map <spec>", "field mapping")
-    .option("--user <id>", "user id (zep, optional for mem0)")
-    .option("--base-url <url>", "override provider base URL")
-    .option("--page-size <n>", "page size hint", "100")
-    .option("--sample <n>", "sample size to print", "5")
+  const plan = program.command("plan").description("preview an import without writing");
+  const planFrom = plan.command("from <source>").description("count and sample source records");
+  addAdapterOptions(planFrom, true)
+    .option("--sample <n>", "sample size", "5")
     .action(async (source: string, opts: CommonAdapterOpts & { sample?: string }) => {
       const adapter = createAdapter(source, buildAdapterConfig(opts));
-      const spinner = ora(`Counting records in ${source}...`).start();
-      const sampleSize = Number.parseInt(opts.sample ?? "5", 10);
-      const plan = await planMigration(adapter, sampleSize);
+      const spinner = ora(`Inspecting ${source}...`).start();
+      const result = await planMigration(adapter, parsePositiveInt(opts.sample, 5, "--sample"));
       spinner.stop();
       process.stdout.write(`${kleur.cyan("source:")} ${source}\n`);
-      process.stdout.write(
-        `${kleur.cyan("total:")}  ${plan.total != null ? plan.total : kleur.dim("unknown")}\n`,
-      );
+      process.stdout.write(`${kleur.cyan("lane:")}   ${adapter.defaultLane}\n`);
+      process.stdout.write(`${kleur.cyan("total:")}  ${result.total ?? "unknown"}\n`);
       process.stdout.write(`${kleur.cyan("sample:")}\n`);
-      for (const rec of plan.sample) {
-        const preview = rec.content.length > 120 ? rec.content.slice(0, 119) + "…" : rec.content;
-        process.stdout.write(
-          `  - ${kleur.dim(rec.sourceId ?? "(no id)")}  ${preview}\n`,
-        );
+      for (const record of result.sample) {
+        const preview = record.content.length > 120 ? `${record.content.slice(0, 119)}…` : record.content;
+        process.stdout.write(`  - ${kleur.dim(record.sourceId ?? "content hash")}  ${preview}\n`);
       }
     });
 
+  const resume = program.command("resume <jobId>").description("resume an interrupted or paused import");
+  addRunOptions(resume, false).action(async (jobId: string, opts: RunOpts) => {
+    const existing = await readJob(jobId);
+    const adapterConfig = mergeAdapterConfig(existing.adapterConfig, opts);
+    const adapter = createAdapter(existing.source, adapterConfig);
+    const lane = parseLane(opts.lane, existing.lane);
+    const containerTag = opts.container ?? existing.containerTag;
+    const writer = getWriter();
+    const bar = startProgress(existing.source, existing.total ?? null);
+    bar.update(existing.written + existing.failed, { failed: existing.failed });
+    let state = await migrate(adapter, writer, {
+      concurrency: parsePositiveInt(opts.concurrency, 5, "--concurrency"),
+      resumeJobId: jobId,
+      lane,
+      containerTag,
+      adapterConfig,
+      onProgress: (progress) =>
+        bar.update(progress.written + progress.failed, { failed: progress.failed }),
+    });
+    bar.stop();
+    if (lane === "document" && opts.wait && state.status !== "paused") {
+      state = await reconcileMigration(
+        writer,
+        state,
+        parsePositiveInt(opts.waitTimeout, 86_400, "--wait-timeout") * 1000,
+      );
+    }
+    printSummary(state);
+  });
+
   program
-    .command("resume <jobId>")
-    .description("resume a previously-failed or paused migration")
-    .option("--concurrency <n>", "concurrent writes", "5")
-    .option("--file <path>", "JSONL file (raw-jsonl adapter)")
-    .option("--map <spec>", "field mapping")
-    .option("--user <id>", "user id")
-    .option("--base-url <url>", "override provider base URL")
-    .option("--page-size <n>", "page size hint", "100")
-    .action(async (jobId: string, opts: CommonAdapterOpts & { concurrency?: string }) => {
-      const existing = await readJob(jobId);
-      const adapter = createAdapter(existing.source, buildAdapterConfig(opts));
-      const writer = getMnemoClient();
-      const concurrency = Number.parseInt(opts.concurrency ?? "5", 10);
-
-      const bar = new cliProgress.SingleBar(
-        {
-          format: `${kleur.cyan("resume")} ${existing.source} |{bar}| {value}/{total} written ({failed} failed) | ETA: {eta_formatted}`,
-          hideCursor: true,
-        },
-        cliProgress.Presets.shades_classic,
+    .command("reconcile <jobId>")
+    .description("refresh all remote ingestion jobs and print the completion report")
+    .option("--wait-timeout <seconds>", "maximum wait", "86400")
+    .action(async (jobId: string, opts: { waitTimeout: string }) => {
+      const state = await reconcileMigration(
+        getWriter(),
+        await readJob(jobId),
+        parsePositiveInt(opts.waitTimeout, 86_400, "--wait-timeout") * 1000,
       );
-      bar.start(existing.total ?? 0, existing.written, { failed: existing.failed });
-
-      const finalState = await migrate(adapter, writer, {
-        concurrency,
-        resumeJobId: jobId,
-        onProgress: (p) => {
-          if (p.total != null && bar.getTotal() !== p.total) bar.setTotal(p.total);
-          bar.update(p.written, { failed: p.failed });
-        },
-      });
-      bar.stop();
-      process.stdout.write(
-        `\n${kleur.green("✓")} resumed job ${finalState.id}: ${finalState.written} written, ${finalState.failed} failed\n`,
-      );
+      printSummary(state);
     });
 
   program
     .command("status [jobId]")
-    .description("show status for a single job, or list recent jobs")
+    .description("show one import report or list recent imports")
     .action(async (jobId?: string) => {
       if (jobId) {
-        const state = await readJob(jobId);
-        process.stdout.write(JSON.stringify(state, null, 2) + "\n");
+        process.stdout.write(`${JSON.stringify(await readJob(jobId), null, 2)}\n`);
         return;
       }
       const jobs = await listJobs();
-      if (jobs.length === 0) {
-        process.stdout.write("No migration jobs yet.\n");
-        return;
-      }
-      for (const j of jobs.slice(0, 20)) {
+      if (jobs.length === 0) process.stdout.write("No migration jobs yet.\n");
+      for (const job of jobs.slice(0, 20)) {
         process.stdout.write(
-          `${j.id}  ${j.status.padEnd(9)}  ${j.source.padEnd(12)}  ${j.written}/${j.total ?? "?"} written\n`,
+          `${job.id}  ${job.status.padEnd(22)} ${job.source.padEnd(12)} ${job.written}/${job.total ?? "?"} written\n`,
         );
       }
     });
 
   program
     .command("cancel <jobId>")
-    .description("mark a job as paused locally")
+    .description("request a running import to pause after its current bounded batch")
     .action(async (jobId: string) => {
       const state = await readJob(jobId);
+      if (["completed", "completed_with_errors", "failed"].includes(state.status)) {
+        throw new Error(`job ${jobId} is already ${state.status}`);
+      }
+      await requestCancellation(jobId);
       state.status = "paused";
       await writeJob(state);
-      process.stdout.write(`${kleur.yellow("⚠")} job ${jobId} marked as paused\n`);
+      process.stdout.write(`${kleur.yellow("!")} pause requested for ${jobId}\n`);
     });
-
-  program.exitOverride((err) => {
-    if (err.code === "commander.helpDisplayed" || err.code === "commander.version") process.exit(0);
-    if (err.code === "commander.unknownCommand" || err.code === "commander.unknownOption") process.exit(2);
-    process.exit(err.exitCode ?? 1);
-  });
 
   return program;
 }
 
 async function main(): Promise<void> {
-  const program = buildCli();
   try {
-    await program.parseAsync(process.argv);
-  } catch (err) {
-    process.stderr.write(kleur.red(`error: ${err instanceof Error ? err.message : String(err)}\n`));
-    process.exit(1);
+    await buildCli().parseAsync(process.argv);
+  } catch (error) {
+    process.stderr.write(kleur.red(`error: ${error instanceof Error ? error.message : String(error)}\n`));
+    process.exitCode = 1;
   }
 }
 
@@ -212,6 +283,4 @@ const isMain =
   process.argv[1]?.endsWith("cli.js") ||
   process.argv[1]?.endsWith("cli.ts");
 
-if (isMain) {
-  void main();
-}
+if (isMain) void main();

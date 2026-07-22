@@ -1,3 +1,5 @@
+export type ImportLane = "memory" | "document";
+
 export interface SourceRecord {
   /** Provider-native id; carried into Mnemo metadata for traceability. */
   sourceId?: string;
@@ -5,6 +7,8 @@ export interface SourceRecord {
   content: string;
   /** Optional metadata to merge into the Mnemo memory. */
   metadata?: Record<string, unknown>;
+  /** Optional source-provided content classification. */
+  contentType?: string;
 }
 
 export interface AdapterConfig {
@@ -22,6 +26,7 @@ export interface AdapterConfig {
 
 export abstract class Adapter {
   abstract readonly name: string;
+  abstract readonly defaultLane: ImportLane;
 
   constructor(protected readonly cfg: AdapterConfig = {}) {}
 
