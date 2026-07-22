@@ -8,8 +8,6 @@ Resumable CLI for importing historical documents and memories into [Mnemo](https
 npm install -g getmnemo-migrate
 ```
 
-Until the package is published, run it from this repository with `npm run dev --`.
-
 ## Quickstart
 
 ```bash

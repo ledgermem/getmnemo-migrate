@@ -50,10 +50,10 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/getmnemo/getmnemo-migrate.git"
+    "url": "git+https://github.com/ledgermem/getmnemo-migrate.git"
   },
-  "homepage": "https://github.com/getmnemo/getmnemo-migrate#readme",
+  "homepage": "https://github.com/ledgermem/getmnemo-migrate#readme",
   "bugs": {
-    "url": "https://github.com/getmnemo/getmnemo-migrate/issues"
+    "url": "https://github.com/ledgermem/getmnemo-migrate/issues"
   }
 }
