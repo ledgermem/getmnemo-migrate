@@ -11,6 +11,19 @@ permissions:
 
 jobs:
   test:
-    uses: getmnemo/.github/.github/workflows/node-test.yml@main
-    with:
-      node-version: "20"
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: ["20", "22"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run contract
+      - run: npm run build
+      - run: npm pack --dry-run

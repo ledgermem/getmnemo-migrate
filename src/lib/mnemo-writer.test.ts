@@ -93,6 +93,124 @@ describe("MnemoWriter", () => {
     ]);
   });
 
+  it("writes same-container memories in one batch request", async () => {
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        requests.push({ url: String(url), init });
+        const body = JSON.parse(String(init?.body)) as {
+          items: Array<{ idempotencyKey: string }>;
+        };
+        return new Response(
+          JSON.stringify({
+            items: body.items.map((item, index) => ({
+              id: `mem_${index + 1}`,
+              idempotencyKey: item.idempotencyKey,
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+    const writer = new MnemoWriter({
+      apiKey: "key",
+      workspaceId: "workspace",
+      apiUrl: "https://api.test",
+    });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "First memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "2", content: "Second memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+    ]);
+    const body = JSON.parse(String(requests[0]?.init?.body)) as { items: unknown[] };
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.url).toBe("https://api.test/v1/memories");
+    expect(body.items).toHaveLength(2);
+    expect(results).toEqual([
+      { reused: false, remoteJobIds: [] },
+      { reused: false, remoteJobIds: [] },
+    ]);
+  });
+
+  it("isolates a malformed memory after a batch is rejected", async () => {
+    const requestSizes: number[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          items: Array<{ content: string; idempotencyKey: string }>;
+        };
+        requestSizes.push(body.items.length);
+        if (body.items.length > 1 || body.items[0]?.content === "bad memory") {
+          return new Response("invalid memory", { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({
+            items: [{ id: "mem_ok", idempotencyKey: body.items[0]?.idempotencyKey }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+    const writer = new MnemoWriter({
+      apiKey: "key",
+      workspaceId: "workspace",
+      apiUrl: "https://api.test",
+    });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "first good memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "2", content: "bad memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "3", content: "second good memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+    ]);
+
+    expect(requestSizes).toEqual([3, 1, 1, 1]);
+    expect(results[0]).toEqual({ reused: false, remoteJobIds: [] });
+    expect(results[1]).toBeInstanceOf(Error);
+    expect(results[2]).toEqual({ reused: false, remoteJobIds: [] });
+  });
+
+  it("does not fan out an unauthorized memory batch", async () => {
+    const fetchMock = vi.fn(async () => new Response("unauthorized", { status: 401 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const writer = new MnemoWriter({
+      apiKey: "bad-key",
+      workspaceId: "workspace",
+      apiUrl: "https://api.test",
+    });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "First memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "2", content: "Second memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+    ]);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(results.every((result) => result instanceof Error)).toBe(true);
+  });
+
   it("falls back to individual writes when the batch endpoint is unavailable", async () => {
     const paths: string[] = [];
     vi.stubGlobal(

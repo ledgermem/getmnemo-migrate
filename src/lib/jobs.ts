@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AdapterConfig, ImportLane } from "../adapters/index.js";
+import { migrationDirectoryFromEnv } from "./environment.js";
 
 export type JobStatus =
   | "running"
@@ -43,7 +44,7 @@ export interface FailedRecord {
 }
 
 function resolveJobsDir(): string {
-  return process.env.GETMNEMO_MIGRATION_DIR ?? join(homedir(), ".getmnemo", "migrations");
+  return migrationDirectoryFromEnv() ?? join(homedir(), ".getmnemo", "migrations");
 }
 
 export function jobsDir(): string {

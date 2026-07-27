@@ -21,10 +21,14 @@ import {
   type JobState,
 } from "./lib/jobs.js";
 import { migrate, planMigration, reconcileMigration } from "./lib/migrator.js";
+import {
+  destinationConfigFromEnv,
+  resolveContainerTag,
+} from "./lib/environment.js";
 import { MnemoWriter } from "./lib/mnemo-writer.js";
 import { verifyRetrieval, type VerificationQuestion } from "./lib/verification.js";
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 
 interface CommonAdapterOpts {
   file?: string;
@@ -79,22 +83,11 @@ function parseLane(value: string | undefined, fallback: ImportLane): ImportLane 
 }
 
 function requireContainer(value: string | undefined): string {
-  const container = value ?? process.env.GETMNEMO_CONTAINER_TAG;
-  if (!container) throw new Error("--container or GETMNEMO_CONTAINER_TAG is required");
-  return container;
+  return resolveContainerTag(value);
 }
 
 function getWriter(): MnemoWriter {
-  const apiKey = process.env.GETMNEMO_API_KEY;
-  const workspaceId = process.env.GETMNEMO_WORKSPACE_ID;
-  if (!apiKey || !workspaceId) {
-    throw new Error("GETMNEMO_API_KEY and GETMNEMO_WORKSPACE_ID must be set");
-  }
-  return new MnemoWriter({
-    apiKey,
-    workspaceId,
-    apiUrl: process.env.GETMNEMO_API_URL,
-  });
+  return new MnemoWriter(destinationConfigFromEnv());
 }
 
 function addAdapterOptions(command: Command, includeDefaults: boolean): Command {

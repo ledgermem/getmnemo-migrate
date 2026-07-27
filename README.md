@@ -1,6 +1,6 @@
 # Mnemo Migrate
 
-Resumable CLI for importing historical documents and memories into [Mnemo](https://mnemohq.com). It accepts common customer exports without giving Mnemo credentials to the source system.
+Move existing documents and memories into [Mnemo](https://mnemohq.com) from files or another memory provider. Imports are resumable, failed records are isolated, and source systems never need to share credentials with Mnemo.
 
 ## Install
 
@@ -11,22 +11,31 @@ npm install -g getmnemo-migrate
 ## Quickstart
 
 ```bash
-export GETMNEMO_API_KEY=mn_...
-export GETMNEMO_WORKSPACE_ID=...
+export MNEMO_API_KEY=mn_...
+export MNEMO_WORKSPACE_ID=...
 
-# Inspect a HubSpot-style CSV export. This makes no API calls.
+# Preview the source. This does not write anything.
 getmnemo-migrate plan from raw-csv \
   --file ./contacts.csv \
   --map 'content=*,id=Record ID'
 
-# Submit it to the isolated pilot container and wait for ingestion.
+# Import it into one customer container.
 getmnemo-migrate from raw-csv \
   --file ./contacts.csv \
   --map 'content=*,id=Record ID' \
   --container pilot:customer-name
 ```
 
-Small documents are sent through Mnemo's bulk endpoint in bounded batches. If the destination is running an older API without that endpoint, the CLI falls back to the existing single-document calls automatically.
+That is the full path: preview, import, then keep the printed job ID for status and retries.
+
+## What the CLI Handles
+
+- Checkpoints each import so it can resume without replaying successful records.
+- Sends documents in batches of up to 50 and memories in batches of up to 100.
+- Falls back to individual records when a malformed item causes a batch rejection.
+- Records malformed source rows and failed writes without stopping valid records.
+- Preserves source IDs and provenance on every imported record.
+- Runs retrieval checks from a JSON question file after the import.
 
 The `content=*` mapping serializes each complete CSV or JSON record. For cleaner source data, map a specific field instead, such as `content=notes,id=record_id,company=company`.
 
@@ -69,10 +78,10 @@ Map `container=<field>` when one approved export contains multiple customers. Ea
 | `supermemory` | `SUPERMEMORY_API_KEY` | `--source-container` is required, `--base-url` |
 | `letta` | `LETTA_API_KEY`, `LETTA_BASE_URL` | Imports core and archival memory |
 
-## Safe Operating Flow
+## Recommended Flow
 
 1. Export data from the source system.
-2. Run `plan from ...` and inspect the count plus sample. No Mnemo credentials are needed for planning.
+2. Run `plan from ...` and inspect the count and sample. Planning makes no Mnemo API calls.
 3. Import into a customer-specific container with conservative concurrency.
 4. Keep the printed migration job ID.
 5. Run `status <jobId>` or `reconcile <jobId>` to obtain the final completion report.
@@ -108,11 +117,11 @@ Then run retrieval acceptance against the same isolated container:
 getmnemo-migrate verify mig_... --questions ./acceptance-questions.json --json
 ```
 
-The command exits non-zero when an expected phrase is missing. For an import that mapped records to several containers, pass `--container` to verify one customer boundary at a time.
+The command exits non-zero when an expected phrase is missing. Its JSON report includes the result IDs that supported each successful check. For an import that mapped records to several containers, pass `--container` to verify one customer boundary at a time.
 
 Cancellation pauses after the current bounded batch. Resume skips successful source records and retries unresolved ones. Mnemo custom IDs and idempotency keys also protect against duplicate writes if local state is lost.
 
-Job state, processed IDs, remote job IDs, and failure journals are stored under `~/.getmnemo/migrations` with owner-only permissions. Set `GETMNEMO_MIGRATION_DIR` to use another state directory.
+Job state, processed IDs, remote job IDs, and failure journals are stored under `~/.getmnemo/migrations` with owner-only permissions. Set `MNEMO_MIGRATION_DIR` to use another state directory.
 
 ## Reliability Limits
 
@@ -130,11 +139,13 @@ Job state, processed IDs, remote job IDs, and failure journals are stored under 
 
 | Variable | Purpose |
 | --- | --- |
-| `GETMNEMO_API_KEY` | Destination API key. Required for writes and reconciliation. |
-| `GETMNEMO_WORKSPACE_ID` | Destination workspace. Required for writes and reconciliation. |
-| `GETMNEMO_API_URL` | API base URL. Defaults to `https://api.mnemohq.com`. |
-| `GETMNEMO_CONTAINER_TAG` | Optional default destination container. |
-| `GETMNEMO_MIGRATION_DIR` | Optional local checkpoint directory. |
+| `MNEMO_API_KEY` | Destination API key. Required for writes and reconciliation. |
+| `MNEMO_WORKSPACE_ID` | Destination workspace. Required for writes and reconciliation. |
+| `MNEMO_API_URL` | API base URL. Defaults to `https://api.mnemohq.com`. |
+| `MNEMO_CONTAINER_TAG` | Optional default destination container. |
+| `MNEMO_MIGRATION_DIR` | Optional local checkpoint directory. |
+
+The older `GETMNEMO_*` variable names remain supported for existing scripts. When both are set, `MNEMO_*` wins.
 
 See [Pilot integration contract](./docs/pilot-integration.md) for the boundary between source exports, Mnemo, governance, and agents.
 

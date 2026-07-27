@@ -5,6 +5,7 @@ const MAX_DOCUMENT_CHARS = 450_000;
 const MAX_MEMORY_CHARS = 3_900;
 const MAX_ATTEMPTS = 5;
 const MAX_BATCH_DOCUMENTS = 50;
+const MAX_BATCH_MEMORIES = 100;
 const MAX_BATCH_BODY_BYTES = 64_000;
 
 export interface WriteOptions {
@@ -139,6 +140,10 @@ export class MnemoWriter implements DestinationWriter {
 
   async writeBatch(inputs: BatchWriteInput[]): Promise<BatchWriteResult[]> {
     if (inputs.length === 0) return [];
+    if (inputs.every(({ record, options }) =>
+      options.lane === "memory" && splitContent(record.content, MAX_MEMORY_CHARS).length === 1)) {
+      return this.writeMemoryBatches(inputs);
+    }
     if (inputs.some(({ record, options }) =>
       options.lane !== "document" || splitDocument(record.content).length !== 1)) {
       return Promise.all(inputs.map(({ record, options }) =>
@@ -208,6 +213,79 @@ export class MnemoWriter implements DestinationWriter {
     return outputs;
   }
 
+  private async writeMemoryBatches(inputs: BatchWriteInput[]): Promise<BatchWriteResult[]> {
+    const outputs: BatchWriteResult[] = Array.from(
+      { length: inputs.length },
+      () => new Error("Mnemo memory batch did not produce a result"),
+    );
+    const groups = new Map<string, Array<{ index: number; input: BatchWriteInput }>>();
+    inputs.forEach((input, index) => {
+      const group = groups.get(input.options.containerTag) ?? [];
+      group.push({ index, input });
+      groups.set(input.options.containerTag, group);
+    });
+
+    for (const [containerTag, group] of groups) {
+      let offset = 0;
+      while (offset < group.length) {
+        let end = Math.min(offset + MAX_BATCH_MEMORIES, group.length);
+        let chunk = group.slice(offset, end);
+        let items = chunk.map(({ input }) =>
+          this.memoryItemPayload(input.record, input.options));
+        while (
+          items.length > 1 &&
+          Buffer.byteLength(JSON.stringify({ containerTag, items })) > MAX_BATCH_BODY_BYTES
+        ) {
+          end -= 1;
+          chunk = group.slice(offset, end);
+          items = chunk.map(({ input }) =>
+            this.memoryItemPayload(input.record, input.options));
+        }
+
+        if (Buffer.byteLength(JSON.stringify({ containerTag, items })) > MAX_BATCH_BODY_BYTES) {
+          const first = chunk[0];
+          if (!first) throw new Error("Mnemo memory batch unexpectedly contained no records");
+          const { index, input } = first;
+          outputs[index] = await this.write(input.record, input.options).catch(
+            (error: unknown) => error instanceof Error ? error : new Error(String(error)),
+          );
+          offset = end;
+          continue;
+        }
+
+        try {
+          await this.request("/v1/memories", {
+            method: "POST",
+            body: JSON.stringify({ containerTag, items }),
+          });
+          for (const { index } of chunk) {
+            outputs[index] = { reused: false, remoteJobIds: [] };
+          }
+        } catch (error) {
+          if (
+            error instanceof MnemoHttpError &&
+            ![400, 404, 405, 409, 413, 422, 501].includes(error.status)
+          ) {
+            for (const { index } of chunk) outputs[index] = error;
+            offset = end;
+            continue;
+          }
+          const fallback = await Promise.all(
+            chunk.map(({ input }) =>
+              this.write(input.record, input.options).catch(
+                (error: unknown) => error instanceof Error ? error : new Error(String(error)),
+              )),
+          );
+          chunk.forEach(({ index }, resultIndex) => {
+            outputs[index] = fallback[resultIndex]!;
+          });
+        }
+        offset = end;
+      }
+    }
+    return outputs;
+  }
+
   private importMetadata(record: SourceRecord, source: string): Record<string, unknown> {
     return {
       ...(record.metadata ?? {}),
@@ -227,8 +305,26 @@ export class MnemoWriter implements DestinationWriter {
     };
   }
 
-  private async writeMemory(record: SourceRecord, options: WriteOptions): Promise<WriteResult> {
+  private memoryItemPayload(
+    record: SourceRecord,
+    options: WriteOptions,
+    content = record.content,
+    suffix = "",
+    part?: { index: number; total: number },
+  ): Record<string, unknown> {
     const identity = sourceIdentity(record);
+    return {
+      content,
+      idempotencyKey: `imp_${sha256(`${options.source}:${identity}${suffix}`)}`,
+      metadata: {
+        ...this.importMetadata(record, options.source),
+        ...(part ? { importPart: part.index, importParts: part.total } : {}),
+      },
+      source: { provider: options.source, sourceId: identity },
+    };
+  }
+
+  private async writeMemory(record: SourceRecord, options: WriteOptions): Promise<WriteResult> {
     const chunks = splitContent(record.content, MAX_MEMORY_CHARS);
     for (let index = 0; index < chunks.length; index += 1) {
       const suffix = chunks.length === 1 ? "" : `:part:${index + 1}-of-${chunks.length}`;
@@ -236,17 +332,13 @@ export class MnemoWriter implements DestinationWriter {
         method: "POST",
         body: JSON.stringify({
           containerTag: options.containerTag,
-          items: [
-            {
-              content: chunks[index],
-              idempotencyKey: `imp_${sha256(`${options.source}:${identity}${suffix}`)}`,
-              metadata: {
-                ...this.importMetadata(record, options.source),
-                ...(chunks.length > 1 ? { importPart: index + 1, importParts: chunks.length } : {}),
-              },
-              source: { provider: options.source, sourceId: identity },
-            },
-          ],
+          items: [this.memoryItemPayload(
+            record,
+            options,
+            chunks[index],
+            suffix,
+            chunks.length > 1 ? { index: index + 1, total: chunks.length } : undefined,
+          )],
         }),
       });
     }
@@ -299,7 +391,7 @@ export class MnemoWriter implements DestinationWriter {
       method: "POST",
       body: JSON.stringify({
         q: question,
-        containerTags: [containerTag],
+        containerTag,
         searchMode: options.searchMode ?? "hybrid",
         limit: options.limit ?? 10,
         includeSources: true,
