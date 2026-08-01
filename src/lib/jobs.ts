@@ -30,6 +30,11 @@ export interface JobState {
   remoteCompleted: number;
   remoteFailed: number;
   remotePending: number;
+  /** Counters retained when a pre-0.3 job adopts the outcome journal. */
+  legacyOutcomeBaseline?: {
+    written: number;
+    reused: number;
+  };
   /** Backward compatibility with jobs written by 0.1.0. */
   processedIds?: string[];
   lastError?: string;

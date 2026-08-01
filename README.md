@@ -127,6 +127,8 @@ status, remote ingestion job IDs, and safe failure classification. Resume and
 cannot replay a record that later succeeded. State is stored under
 `~/.getmnemo/migrations` with owner-only permissions. Set
 `MNEMO_MIGRATION_DIR` to use another state directory.
+Jobs created by earlier package versions keep their existing progress when
+they first adopt the outcome journal.
 
 ## Reliability Limits
 

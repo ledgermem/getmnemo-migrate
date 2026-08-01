@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Adapter, type SourceRecord } from "./adapters/base.js";
 import {
   appendOutcome,
+  appendProcessedId,
   listJobs,
   loadFailures,
   requestCancellation,
@@ -201,6 +202,56 @@ describe("migrate", () => {
     expect(resumedWriter.calls.map((call) => call.record.sourceId)).toEqual(["2", "3"]);
     expect(resumed.written).toBe(3);
     expect(resumed.failed).toBe(0);
+  });
+
+  it("preserves legacy counters across multiple resumes after adopting outcomes", async () => {
+    const jobId = "mig_legacy_resume";
+    await writeJob({
+      id: jobId,
+      source: "mock",
+      lane: "memory",
+      containerTag: "customer-import",
+      adapterConfig: { file: "fixture.jsonl" },
+      status: "paused",
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      total: 4,
+      written: 2,
+      reused: 1,
+      failed: 0,
+      remoteCompleted: 0,
+      remoteFailed: 0,
+      remotePending: 0,
+    });
+    await appendProcessedId(jobId, "1");
+    await appendProcessedId(jobId, "2");
+
+    const records = [
+      ...RECORDS,
+      { sourceId: "4", content: "fourth memory" },
+    ];
+    const firstWriter = new MockWriter();
+    firstWriter.onWrite = async () => {
+      await requestCancellation(jobId);
+    };
+    const paused = await migrate(new MockAdapter(records), firstWriter, {
+      ...options("memory"),
+      concurrency: 1,
+      resumeJobId: jobId,
+    });
+    expect(paused.status).toBe("paused");
+    expect(paused.written).toBe(3);
+
+    const resumedWriter = new MockWriter();
+    const completed = await migrate(new MockAdapter(records), resumedWriter, {
+      ...options("memory"),
+      concurrency: 1,
+      resumeJobId: jobId,
+    });
+
+    expect(resumedWriter.calls.map((call) => call.record.sourceId)).toEqual(["4"]);
+    expect(completed.written).toBe(4);
+    expect(completed.reused).toBe(1);
   });
 
   it("pauses after the current bounded batch when cancellation is requested", async () => {

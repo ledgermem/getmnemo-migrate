@@ -162,10 +162,24 @@ export async function migrate(
   await clearCancellation(state.id);
   const outcomeState = await loadOutcomeState(state.id);
   const remoteJobs = new Set(await loadRemoteJobs(state.id));
+  const seen = await loadProcessedIds(state.id, state.processedIds ?? []);
+  if (
+    options.resumeJobId &&
+    !state.legacyOutcomeBaseline &&
+    outcomeState.size === 0 &&
+    seen.size > 0
+  ) {
+    state.legacyOutcomeBaseline = {
+      written: state.written,
+      reused: state.reused,
+    };
+  }
   if (outcomeState.size > 0) {
     const latest = [...outcomeState.values()];
-    state.written = latest.filter((outcome) => outcome.outcome === "success").length;
-    state.reused = latest.filter(
+    state.written = (state.legacyOutcomeBaseline?.written ?? 0) + latest.filter(
+      (outcome) => outcome.outcome === "success",
+    ).length;
+    state.reused = (state.legacyOutcomeBaseline?.reused ?? 0) + latest.filter(
       (outcome) => outcome.outcome === "success" && outcome.reused,
     ).length;
     state.failed = latest.filter((outcome) => outcome.outcome === "failure").length;
@@ -220,7 +234,6 @@ export async function migrate(
     });
   });
 
-  const seen = await loadProcessedIds(state.id, state.processedIds ?? []);
   let batch: SourceRecord[] = [];
 
   const commitBatch = async (): Promise<void> => {
