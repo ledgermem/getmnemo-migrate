@@ -3,7 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Adapter, type SourceRecord } from "./adapters/base.js";
-import { listJobs, loadFailures, requestCancellation } from "./lib/jobs.js";
+import {
+  appendOutcome,
+  listJobs,
+  loadFailures,
+  requestCancellation,
+  writeJob,
+} from "./lib/jobs.js";
 import { migrate, planMigration, reconcileMigration } from "./lib/migrator.js";
 import type {
   DestinationWriter,
@@ -170,6 +176,29 @@ describe("migrate", () => {
     });
     expect(resumedWriter.calls.map((call) => call.record.sourceId)).toEqual(["2"]);
     expect(resumed.status).toBe("completed");
+    expect(resumed.written).toBe(3);
+    expect(resumed.failed).toBe(0);
+  });
+
+  it("rebuilds stale job counters from durable outcomes before resuming", async () => {
+    const writer = new MockWriter();
+    const stale = await migrate(new MockAdapter(RECORDS.slice(0, 1)), writer, options("memory"));
+    await writeJob({ ...stale, status: "paused", written: 0, reused: 0, failed: 0 });
+    await appendOutcome(stale.id, {
+      sourceId: "1",
+      outcome: "success",
+      reused: false,
+      remoteJobIds: [],
+      occurredAt: new Date().toISOString(),
+    });
+
+    const resumedWriter = new MockWriter();
+    const resumed = await migrate(new MockAdapter(RECORDS), resumedWriter, {
+      ...options("memory"),
+      resumeJobId: stale.id,
+    });
+
+    expect(resumedWriter.calls.map((call) => call.record.sourceId)).toEqual(["2", "3"]);
     expect(resumed.written).toBe(3);
     expect(resumed.failed).toBe(0);
   });
