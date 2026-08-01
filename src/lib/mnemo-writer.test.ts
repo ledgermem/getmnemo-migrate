@@ -121,6 +121,79 @@ describe("MnemoWriter", () => {
     ]);
   });
 
+  it("fails every document when batch totals contradict the item results", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            success: 2,
+            failed: 0,
+            results: [
+              { index: 0, status: "accepted", jobId: "job_1", reused: false },
+              { index: 1, status: "failed", error: "invalid document" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )),
+    );
+    const writer = new MnemoWriter({
+      apiKey: "key",
+      workspaceId: "workspace",
+      apiUrl: "https://api.test",
+    });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "First" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "2", content: "Second" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:one" },
+      },
+    ]);
+
+    expect(results.every((result) => result instanceof Error)).toBe(true);
+    expect((results[0] as Error).message).toMatch(/protocol/i);
+  });
+
+  it("fails every document when the batch response repeats an input index", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            success: 2,
+            failed: 0,
+            results: [
+              { index: 0, status: "accepted", jobId: "job_1", reused: false },
+              { index: 0, status: "accepted", jobId: "job_2", reused: false },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )),
+    );
+    const writer = new MnemoWriter({
+      apiKey: "key",
+      workspaceId: "workspace",
+      apiUrl: "https://api.test",
+    });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "First" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "2", content: "Second" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:one" },
+      },
+    ]);
+
+    expect(results.every((result) => result instanceof Error)).toBe(true);
+  });
+
   it("writes same-container memories in one batch request", async () => {
     const requests: Array<{ url: string; init?: RequestInit }> = [];
     vi.stubGlobal(
