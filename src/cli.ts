@@ -278,7 +278,9 @@ export function buildCli(): Command {
     const original = await readJob(jobId);
     const failures = await loadFailures(jobId);
     const sourceIds = new Set(
-      failures.filter((failure) => failure.kind !== "source").map((failure) => failure.sourceId),
+      failures
+        .filter((failure) => failure.kind !== "source" && failure.retryable !== false)
+        .map((failure) => failure.sourceId),
     );
     if (sourceIds.size === 0) throw new Error(`job ${jobId} has no failed writes to retry`);
     const adapterConfig = mergeAdapterConfig(original.adapterConfig, opts);

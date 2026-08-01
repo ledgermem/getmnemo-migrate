@@ -49,10 +49,84 @@ function sha256(value: string): string {
 }
 
 class MnemoHttpError extends Error {
+  readonly retryable: boolean;
+
   constructor(readonly status: number, message: string) {
     super(message);
     this.name = "MnemoHttpError";
+    this.retryable = status === 429 || status >= 500;
   }
+}
+
+class MnemoProtocolError extends Error {
+  readonly retryable = false;
+
+  constructor(message: string) {
+    super(`Mnemo protocol error: ${message}`);
+    this.name = "MnemoProtocolError";
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseMemoryReceipt(
+  value: unknown,
+  expectedItems: number,
+): Array<"created" | "deduplicated"> {
+  if (!isRecord(value) || !Array.isArray(value.items) || value.items.length !== expectedItems) {
+    throw new MnemoProtocolError(`expected ${expectedItems} returned memories`);
+  }
+  const receipt = value.receipt;
+  if (!isRecord(receipt) || receipt.status !== "searchable" || !Array.isArray(receipt.items)) {
+    throw new MnemoProtocolError("missing searchable memory receipt");
+  }
+  if (receipt.items.length !== expectedItems) {
+    throw new MnemoProtocolError(`expected ${expectedItems} memory receipt items`);
+  }
+
+  const statuses: Array<"created" | "deduplicated" | undefined> = Array.from({
+    length: expectedItems,
+  });
+  for (const item of receipt.items) {
+    if (!isRecord(item)) throw new MnemoProtocolError("memory receipt item is not an object");
+    const index = item.inputIndex;
+    if (
+      typeof index !== "number" ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= expectedItems ||
+      statuses[index] !== undefined
+    ) {
+      throw new MnemoProtocolError("memory receipt indexes are missing, duplicated, or invalid");
+    }
+    if (typeof item.memoryId !== "string" || item.memoryId.length === 0) {
+      throw new MnemoProtocolError(`memory receipt item ${index} has no memory id`);
+    }
+    if (item.status !== "created" && item.status !== "deduplicated") {
+      throw new MnemoProtocolError(`memory receipt item ${index} has an unknown status`);
+    }
+    statuses[index] = item.status;
+  }
+  if (statuses.some((status) => status === undefined)) {
+    throw new MnemoProtocolError("memory receipt omitted an input item");
+  }
+
+  if (value.stats !== undefined) {
+    if (!isRecord(value.stats)) throw new MnemoProtocolError("memory stats are not an object");
+    const created = statuses.filter((status) => status === "created").length;
+    const deduplicated = expectedItems - created;
+    if (
+      value.stats.total !== expectedItems ||
+      value.stats.created !== created ||
+      value.stats.deduplicated !== deduplicated
+    ) {
+      throw new MnemoProtocolError("memory stats do not match receipt outcomes");
+    }
+  }
+
+  return statuses as Array<"created" | "deduplicated">;
 }
 
 export function sourceIdentity(record: SourceRecord): string {
@@ -172,19 +246,56 @@ export class MnemoWriter implements DestinationWriter {
       }
 
       try {
-        const response = await this.request<{
-          results: Array<{
-            index: number;
-            status: "accepted" | "failed";
-            jobId?: string;
-            reused?: boolean;
-            error?: string;
-          }>;
-        }>("/v1/documents/batch", {
-          method: "POST",
-          body: JSON.stringify({ documents }),
-        });
-        const byIndex = new Map(response.results.map((result) => [result.index, result]));
+        const response = await this.request<unknown>(
+          "/v1/documents/batch",
+          {
+            method: "POST",
+            body: JSON.stringify({ documents }),
+          },
+        );
+        if (!isRecord(response) || !Array.isArray(response.results)) {
+          throw new MnemoProtocolError("document batch response has no results array");
+        }
+        const typedResults: Array<{
+          index: number;
+          status: "accepted" | "failed";
+          jobId?: string;
+          reused?: boolean;
+          error?: string;
+        }> = [];
+        const seenIndexes = new Set<number>();
+        for (const rawResult of response.results) {
+          if (!isRecord(rawResult)) {
+            throw new MnemoProtocolError("document batch result is not an object");
+          }
+          const index = rawResult.index;
+          if (
+            typeof index !== "number" ||
+            !Number.isInteger(index) ||
+            index < 0 ||
+            index >= documents.length ||
+            seenIndexes.has(index)
+          ) {
+            throw new MnemoProtocolError(
+              "document result indexes are missing, duplicated, or invalid",
+            );
+          }
+          if (rawResult.status !== "accepted" && rawResult.status !== "failed") {
+            throw new MnemoProtocolError(`document result ${index} has an unknown status`);
+          }
+          seenIndexes.add(index);
+          typedResults.push({
+            index,
+            status: rawResult.status,
+            ...(typeof rawResult.jobId === "string" ? { jobId: rawResult.jobId } : {}),
+            ...(typeof rawResult.reused === "boolean" ? { reused: rawResult.reused } : {}),
+            ...(typeof rawResult.error === "string" ? { error: rawResult.error } : {}),
+          });
+        }
+        if (seenIndexes.size !== documents.length) {
+          throw new MnemoProtocolError("document batch response omitted an input item");
+        }
+        const byIndex = new Map(typedResults.map((result) => [result.index, result]));
         for (let index = 0; index < documents.length; index += 1) {
           const result = byIndex.get(index);
           if (!result) {
@@ -253,37 +364,44 @@ export class MnemoWriter implements DestinationWriter {
           continue;
         }
 
-        try {
-          await this.request("/v1/memories", {
-            method: "POST",
-            body: JSON.stringify({ containerTag, items }),
-          });
-          for (const { index } of chunk) {
-            outputs[index] = { reused: false, remoteJobIds: [] };
-          }
-        } catch (error) {
-          if (
-            error instanceof MnemoHttpError &&
-            ![400, 404, 405, 409, 413, 422, 501].includes(error.status)
-          ) {
-            for (const { index } of chunk) outputs[index] = error;
-            offset = end;
-            continue;
-          }
-          const fallback = await Promise.all(
-            chunk.map(({ input }) =>
-              this.write(input.record, input.options).catch(
-                (error: unknown) => error instanceof Error ? error : new Error(String(error)),
-              )),
-          );
-          chunk.forEach(({ index }, resultIndex) => {
-            outputs[index] = fallback[resultIndex]!;
-          });
-        }
+        await this.writeMemoryChunk(containerTag, chunk, outputs);
         offset = end;
       }
     }
     return outputs;
+  }
+
+  private async writeMemoryChunk(
+    containerTag: string,
+    chunk: Array<{ index: number; input: BatchWriteInput }>,
+    outputs: BatchWriteResult[],
+  ): Promise<void> {
+    const items = chunk.map(({ input }) =>
+      this.memoryItemPayload(input.record, input.options));
+    try {
+      const response = await this.request<unknown>("/v1/memories", {
+        method: "POST",
+        body: JSON.stringify({ containerTag, items }),
+      });
+      const statuses = parseMemoryReceipt(response, items.length);
+      chunk.forEach(({ index }, resultIndex) => {
+        outputs[index] = {
+          reused: statuses[resultIndex] === "deduplicated",
+          remoteJobIds: [],
+        };
+      });
+    } catch (error) {
+      const normalized = error instanceof Error ? error : new Error(String(error));
+      const itemSpecific =
+        error instanceof MnemoHttpError && [400, 409, 413, 422].includes(error.status);
+      if (itemSpecific && chunk.length > 1) {
+        const midpoint = Math.floor(chunk.length / 2);
+        await this.writeMemoryChunk(containerTag, chunk.slice(0, midpoint), outputs);
+        await this.writeMemoryChunk(containerTag, chunk.slice(midpoint), outputs);
+        return;
+      }
+      for (const { index } of chunk) outputs[index] = normalized;
+    }
   }
 
   private importMetadata(record: SourceRecord, source: string): Record<string, unknown> {
@@ -326,9 +444,10 @@ export class MnemoWriter implements DestinationWriter {
 
   private async writeMemory(record: SourceRecord, options: WriteOptions): Promise<WriteResult> {
     const chunks = splitContent(record.content, MAX_MEMORY_CHARS);
+    let reused = true;
     for (let index = 0; index < chunks.length; index += 1) {
       const suffix = chunks.length === 1 ? "" : `:part:${index + 1}-of-${chunks.length}`;
-      await this.request("/v1/memories", {
+      const response = await this.request<unknown>("/v1/memories", {
         method: "POST",
         body: JSON.stringify({
           containerTag: options.containerTag,
@@ -341,8 +460,9 @@ export class MnemoWriter implements DestinationWriter {
           )],
         }),
       });
+      reused = parseMemoryReceipt(response, 1)[0] === "deduplicated" && reused;
     }
-    return { reused: false, remoteJobIds: [] };
+    return { reused, remoteJobIds: [] };
   }
 
   private async writeDocument(record: SourceRecord, options: WriteOptions): Promise<WriteResult> {
