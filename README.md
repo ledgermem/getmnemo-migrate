@@ -32,7 +32,7 @@ That is the full path: preview, import, then keep the printed job ID for status 
 
 - Checkpoints each import so it can resume without replaying successful records.
 - Sends documents in batches of up to 50 and memories in batches of up to 100.
-- Falls back to individual records when a malformed item causes a batch rejection.
+- Divides a rejected memory batch until the exact malformed records are isolated.
 - Records malformed source rows and failed writes without stopping valid records.
 - Preserves source IDs and provenance on every imported record.
 - Runs retrieval checks from a JSON question file after the import.
@@ -121,14 +121,25 @@ The command exits non-zero when an expected phrase is missing. Its JSON report i
 
 Cancellation pauses after the current bounded batch. Resume skips successful source records and retries unresolved ones. Mnemo custom IDs and idempotency keys also protect against duplicate writes if local state is lost.
 
-Job state, processed IDs, remote job IDs, and failure journals are stored under `~/.getmnemo/migrations` with owner-only permissions. Set `MNEMO_MIGRATION_DIR` to use another state directory.
+Each record outcome is durably journaled together with its source ID, reuse
+status, remote ingestion job IDs, and safe failure classification. Resume and
+`retry-failed` use the latest outcome for each source record, so an old failure
+cannot replay a record that later succeeded. State is stored under
+`~/.getmnemo/migrations` with owner-only permissions. Set
+`MNEMO_MIGRATION_DIR` to use another state directory.
+Jobs created by earlier package versions keep their existing progress when
+they first adopt the outcome journal.
 
 ## Reliability Limits
 
 - Concurrency is capped at 25 even if a larger value is requested.
 - HTTP 429 and server/network failures retry up to five times with backoff.
+- Successful memory responses are accepted only when every input has one
+  unique `created` or `deduplicated` searchable receipt.
+- Document batch totals and item indexes must agree before any item is
+  checkpointed.
 - Malformed JSONL rows are journaled while valid rows continue.
-- Failed writes can be retried in a new job without replaying successful records.
+- Only the latest unresolved retryable writes can be retried in a new job.
 - Bulk requests contain at most 50 documents and stay below a conservative request-size ceiling.
 - Documents larger than the API limit are split deterministically near line boundaries.
 - Atomic memories longer than the memory endpoint limit are split with part metadata.

@@ -30,6 +30,11 @@ export interface JobState {
   remoteCompleted: number;
   remoteFailed: number;
   remotePending: number;
+  /** Counters retained when a pre-0.3 job adopts the outcome journal. */
+  legacyOutcomeBaseline?: {
+    written: number;
+    reused: number;
+  };
   /** Backward compatibility with jobs written by 0.1.0. */
   processedIds?: string[];
   lastError?: string;
@@ -41,7 +46,25 @@ export interface FailedRecord {
   error: string;
   occurredAt: string;
   kind?: "source" | "write";
+  retryable?: boolean;
 }
+
+export type MigrationOutcome =
+  | {
+      sourceId: string;
+      outcome: "success";
+      reused: boolean;
+      remoteJobIds: string[];
+      occurredAt: string;
+    }
+  | {
+      sourceId: string;
+      outcome: "failure";
+      kind: "source" | "write";
+      error: string;
+      retryable: boolean;
+      occurredAt: string;
+    };
 
 function resolveJobsDir(): string {
   return migrationDirectoryFromEnv() ?? join(homedir(), ".getmnemo", "migrations");
@@ -82,18 +105,76 @@ async function appendLine(path: string, line: string): Promise<void> {
   await fs.appendFile(path, line + "\n", { mode: 0o600 });
 }
 
+async function appendDurableLine(path: string, line: string): Promise<void> {
+  await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const handle = await fs.open(path, "a", 0o600);
+  try {
+    await handle.writeFile(line + "\n");
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function loadOutcomes(jobId: string): Promise<MigrationOutcome[]> {
+  try {
+    const raw = await fs.readFile(artifactPath(jobId, "outcomes.jsonl"), "utf8");
+    const lines = raw.split("\n");
+    const outcomes: MigrationOutcome[] = [];
+    for (const [index, line] of lines.entries()) {
+      if (!line) continue;
+      try {
+        outcomes.push(JSON.parse(line) as MigrationOutcome);
+      } catch (error) {
+        const isTornFinalLine = index === lines.length - 1 && !raw.endsWith("\n");
+        if (isTornFinalLine) break;
+        throw error;
+      }
+    }
+    return outcomes;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+export async function appendOutcome(
+  jobId: string,
+  outcome: MigrationOutcome,
+): Promise<void> {
+  await appendDurableLine(
+    artifactPath(jobId, "outcomes.jsonl"),
+    JSON.stringify(outcome),
+  );
+}
+
+export async function loadOutcomeState(
+  jobId: string,
+): Promise<Map<string, MigrationOutcome>> {
+  const latest = new Map<string, MigrationOutcome>();
+  for (const outcome of await loadOutcomes(jobId)) {
+    latest.set(outcome.sourceId, outcome);
+  }
+  return latest;
+}
+
 export async function appendProcessedId(jobId: string, sourceId: string): Promise<void> {
   await appendLine(artifactPath(jobId, "processed"), sourceId);
 }
 
 export async function loadProcessedIds(jobId: string, legacy: string[] = []): Promise<Set<string>> {
+  const processed = new Set(legacy);
   try {
     const raw = await fs.readFile(artifactPath(jobId, "processed"), "utf8");
-    return new Set([...legacy, ...raw.split("\n").filter(Boolean)]);
+    for (const sourceId of raw.split("\n").filter(Boolean)) processed.add(sourceId);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Set(legacy);
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  for (const [sourceId, outcome] of await loadOutcomeState(jobId)) {
+    if (outcome.outcome === "success") processed.add(sourceId);
+    else processed.delete(sourceId);
+  }
+  return processed;
 }
 
 export async function appendRemoteJob(jobId: string, remoteJobId: string): Promise<void> {
@@ -101,13 +182,18 @@ export async function appendRemoteJob(jobId: string, remoteJobId: string): Promi
 }
 
 export async function loadRemoteJobs(jobId: string): Promise<string[]> {
+  const remoteJobs = new Set<string>();
   try {
     const raw = await fs.readFile(artifactPath(jobId, "remote-jobs"), "utf8");
-    return [...new Set(raw.split("\n").filter(Boolean))];
+    for (const jobId of raw.split("\n").filter(Boolean)) remoteJobs.add(jobId);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  for (const outcome of (await loadOutcomeState(jobId)).values()) {
+    if (outcome.outcome !== "success") continue;
+    for (const remoteJobId of outcome.remoteJobIds) remoteJobs.add(remoteJobId);
+  }
+  return [...remoteJobs];
 }
 
 export async function appendFailure(jobId: string, failure: FailedRecord): Promise<void> {
@@ -115,16 +201,31 @@ export async function appendFailure(jobId: string, failure: FailedRecord): Promi
 }
 
 export async function loadFailures(jobId: string): Promise<FailedRecord[]> {
+  const latest = new Map<string, FailedRecord>();
   try {
     const raw = await fs.readFile(artifactPath(jobId, "failures.jsonl"), "utf8");
-    return raw
+    const failures = raw
       .split("\n")
       .filter(Boolean)
       .map((line) => JSON.parse(line) as FailedRecord);
+    for (const failure of failures) latest.set(failure.sourceId, failure);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  for (const [sourceId, outcome] of await loadOutcomeState(jobId)) {
+    if (outcome.outcome === "success") {
+      latest.delete(sourceId);
+    } else {
+      latest.set(sourceId, {
+        sourceId,
+        error: outcome.error,
+        occurredAt: outcome.occurredAt,
+        kind: outcome.kind,
+        retryable: outcome.retryable,
+      });
+    }
+  }
+  return [...latest.values()];
 }
 
 export async function requestCancellation(jobId: string): Promise<void> {

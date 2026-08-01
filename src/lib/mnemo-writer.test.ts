@@ -1,6 +1,34 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MnemoWriter, sourceIdentity, splitDocument } from "./mnemo-writer.js";
 
+function memoryResponse(
+  items: Array<{ idempotencyKey: string }>,
+  statuses: Array<"created" | "deduplicated"> = items.map(() => "created"),
+): Record<string, unknown> {
+  const created = statuses.filter((status) => status === "created").length;
+  return {
+    items: items.map((item, index) => ({
+      id: `mem_${index + 1}`,
+      idempotencyKey: item.idempotencyKey,
+    })),
+    stats: {
+      total: items.length,
+      created,
+      deduplicated: items.length - created,
+    },
+    receipt: {
+      writeId: "22222222-2222-4222-8222-222222222222",
+      status: "searchable",
+      searchableAt: "2026-07-28T09:15:00.000Z",
+      items: items.map((_, inputIndex) => ({
+        inputIndex,
+        memoryId: `mem_${inputIndex + 1}`,
+        status: statuses[inputIndex],
+      })),
+    },
+  };
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -93,6 +121,79 @@ describe("MnemoWriter", () => {
     ]);
   });
 
+  it("fails every document when batch totals contradict the item results", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            success: 2,
+            failed: 0,
+            results: [
+              { index: 0, status: "accepted", jobId: "job_1", reused: false },
+              { index: 1, status: "failed", error: "invalid document" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )),
+    );
+    const writer = new MnemoWriter({
+      apiKey: "key",
+      workspaceId: "workspace",
+      apiUrl: "https://api.test",
+    });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "First" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "2", content: "Second" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:one" },
+      },
+    ]);
+
+    expect(results.every((result) => result instanceof Error)).toBe(true);
+    expect((results[0] as Error).message).toMatch(/protocol/i);
+  });
+
+  it("fails every document when the batch response repeats an input index", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            success: 2,
+            failed: 0,
+            results: [
+              { index: 0, status: "accepted", jobId: "job_1", reused: false },
+              { index: 0, status: "accepted", jobId: "job_2", reused: false },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )),
+    );
+    const writer = new MnemoWriter({
+      apiKey: "key",
+      workspaceId: "workspace",
+      apiUrl: "https://api.test",
+    });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "First" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "2", content: "Second" },
+        options: { lane: "document", source: "raw-jsonl", containerTag: "customer:one" },
+      },
+    ]);
+
+    expect(results.every((result) => result instanceof Error)).toBe(true);
+  });
+
   it("writes same-container memories in one batch request", async () => {
     const requests: Array<{ url: string; init?: RequestInit }> = [];
     vi.stubGlobal(
@@ -103,12 +204,7 @@ describe("MnemoWriter", () => {
           items: Array<{ idempotencyKey: string }>;
         };
         return new Response(
-          JSON.stringify({
-            items: body.items.map((item, index) => ({
-              id: `mem_${index + 1}`,
-              idempotencyKey: item.idempotencyKey,
-            })),
-          }),
+          JSON.stringify(memoryResponse(body.items)),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }),
@@ -140,6 +236,113 @@ describe("MnemoWriter", () => {
     ]);
   });
 
+  it("maps deduplicated memory receipts to reused import records", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          items: Array<{ idempotencyKey: string }>;
+        };
+        return new Response(JSON.stringify(memoryResponse(body.items, ["deduplicated", "created"])), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const writer = new MnemoWriter({
+      apiKey: "key",
+      workspaceId: "workspace",
+      apiUrl: "https://api.test",
+    });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "Existing memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "2", content: "New memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+    ]);
+
+    expect(results).toEqual([
+      { reused: true, remoteJobIds: [] },
+      { reused: false, remoteJobIds: [] },
+    ]);
+  });
+
+  it("fails closed when a successful memory response omits a receipt item", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          items: Array<{ idempotencyKey: string }>;
+        };
+        const response = memoryResponse(body.items);
+        (response.receipt as { items: unknown[] }).items.pop();
+        return new Response(JSON.stringify(response), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const writer = new MnemoWriter({
+      apiKey: "key",
+      workspaceId: "workspace",
+      apiUrl: "https://api.test",
+    });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "First memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+      {
+        record: { sourceId: "2", content: "Second memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+    ]);
+
+    expect(results).toHaveLength(2);
+    expect(results.every((result) => result instanceof Error)).toBe(true);
+    expect((results[0] as Error).message).toMatch(/receipt/i);
+  });
+
+  it("fails closed when a memory receipt points at a different returned memory", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          items: Array<{ idempotencyKey: string }>;
+        };
+        const response = memoryResponse(body.items);
+        (
+          (response.receipt as { items: Array<{ memoryId: string }> }).items[0]!
+        ).memoryId = "mem_different";
+        return new Response(JSON.stringify(response), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const writer = new MnemoWriter({
+      apiKey: "key",
+      workspaceId: "workspace",
+      apiUrl: "https://api.test",
+    });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "First memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+    ]);
+
+    expect(results[0]).toBeInstanceOf(Error);
+    expect((results[0] as Error).message).toMatch(/receipt/i);
+  });
+
   it("isolates a malformed memory after a batch is rejected", async () => {
     const requestSizes: number[] = [];
     vi.stubGlobal(
@@ -153,9 +356,7 @@ describe("MnemoWriter", () => {
           return new Response("invalid memory", { status: 400 });
         }
         return new Response(
-          JSON.stringify({
-            items: [{ id: "mem_ok", idempotencyKey: body.items[0]?.idempotencyKey }],
-          }),
+          JSON.stringify(memoryResponse(body.items)),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }),
@@ -181,7 +382,7 @@ describe("MnemoWriter", () => {
       },
     ]);
 
-    expect(requestSizes).toEqual([3, 1, 1, 1]);
+    expect(requestSizes).toEqual([3, 1, 2, 1, 1]);
     expect(results[0]).toEqual({ reused: false, remoteJobIds: [] });
     expect(results[1]).toBeInstanceOf(Error);
     expect(results[2]).toEqual({ reused: false, remoteJobIds: [] });
@@ -249,7 +450,10 @@ describe("MnemoWriter", () => {
       if (bodies.length === 1) {
         return new Response("busy", { status: 429, headers: { "retry-after": "0" } });
       }
-      return new Response(JSON.stringify({ id: "memory_1" }), {
+      const body = JSON.parse(bodies[bodies.length - 1]!) as {
+        items: Array<{ idempotencyKey: string }>;
+      };
+      return new Response(JSON.stringify(memoryResponse(body.items)), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
@@ -270,8 +474,11 @@ describe("MnemoWriter", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-        bodies.push(JSON.parse(String(init?.body)) as (typeof bodies)[number]);
-        return new Response(JSON.stringify({ id: "memory" }), {
+        const body = JSON.parse(String(init?.body)) as (typeof bodies)[number] & {
+          items: Array<{ idempotencyKey: string }>;
+        };
+        bodies.push(body);
+        return new Response(JSON.stringify(memoryResponse(body.items)), {
           status: 200,
           headers: { "content-type": "application/json" },
         });

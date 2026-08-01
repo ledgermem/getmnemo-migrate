@@ -1,17 +1,17 @@
 import type { Adapter, AdapterConfig, ImportLane, SourceRecord } from "../adapters/index.js";
 import {
   acquireSourceLock,
-  appendFailure,
-  appendProcessedId,
-  appendRemoteJob,
+  appendOutcome,
   cancellationRequested,
   clearCancellation,
+  loadOutcomeState,
   loadProcessedIds,
   loadRemoteJobs,
   newJobId,
   readJob,
   writeJob,
   type JobState,
+  type MigrationOutcome,
 } from "./jobs.js";
 import type { DestinationWriter } from "./mnemo-writer.js";
 import { sourceIdentity } from "./mnemo-writer.js";
@@ -34,7 +34,12 @@ export interface PlanResult {
 
 type RecordOutcome =
   | { kind: "success"; sourceId: string; reused: boolean; remoteJobIds: string[] }
-  | { kind: "failure"; sourceId: string; error: string };
+  | { kind: "failure"; sourceId: string; error: string; retryable: boolean };
+
+function errorIsRetryable(error: Error): boolean {
+  const value = (error as Error & { retryable?: unknown }).retryable;
+  return typeof value === "boolean" ? value : true;
+}
 
 export async function planMigration(adapter: Adapter, sampleSize = 5): Promise<PlanResult> {
   const total = await adapter.count();
@@ -65,8 +70,22 @@ async function processBatch(
     return records.map((record, index): RecordOutcome => {
       const sourceId = sourceIdentity(record);
       const result = results[index];
-      if (!result) return { kind: "failure", sourceId, error: "batch writer omitted a result" };
-      if (result instanceof Error) return { kind: "failure", sourceId, error: result.message };
+      if (!result) {
+        return {
+          kind: "failure",
+          sourceId,
+          error: "batch writer omitted a result",
+          retryable: false,
+        };
+      }
+      if (result instanceof Error) {
+        return {
+          kind: "failure",
+          sourceId,
+          error: result.message,
+          retryable: errorIsRetryable(result),
+        };
+      }
       return { kind: "success", sourceId, ...result };
     });
   }
@@ -85,6 +104,7 @@ async function processBatch(
           kind: "failure",
           sourceId,
           error: error instanceof Error ? error.message : String(error),
+          retryable: error instanceof Error ? errorIsRetryable(error) : true,
         };
       }
     }),
@@ -140,14 +160,70 @@ export async function migrate(
   const lockKey = [adapter.name, options.containerTag, options.adapterConfig.file ?? "remote"].join(":");
   const releaseLock = await acquireSourceLock(lockKey);
   await clearCancellation(state.id);
+  const outcomeState = await loadOutcomeState(state.id);
+  const remoteJobs = new Set(await loadRemoteJobs(state.id));
+  const seen = await loadProcessedIds(state.id, state.processedIds ?? []);
+  if (
+    options.resumeJobId &&
+    !state.legacyOutcomeBaseline &&
+    outcomeState.size === 0 &&
+    seen.size > 0
+  ) {
+    state.legacyOutcomeBaseline = {
+      written: state.written,
+      reused: state.reused,
+    };
+  }
+  if (outcomeState.size > 0) {
+    const latest = [...outcomeState.values()];
+    state.written = (state.legacyOutcomeBaseline?.written ?? 0) + latest.filter(
+      (outcome) => outcome.outcome === "success",
+    ).length;
+    state.reused = (state.legacyOutcomeBaseline?.reused ?? 0) + latest.filter(
+      (outcome) => outcome.outcome === "success" && outcome.reused,
+    ).length;
+    state.failed = latest.filter((outcome) => outcome.outcome === "failure").length;
+    state.remotePending = Math.max(
+      0,
+      remoteJobs.size - state.remoteCompleted - state.remoteFailed,
+    );
+  }
   await writeJob(state);
 
+  const recordOutcome = async (outcome: MigrationOutcome): Promise<void> => {
+    const previous = outcomeState.get(outcome.sourceId);
+    await appendOutcome(state.id, outcome);
+
+    if (previous?.outcome === "success") {
+      state.written -= 1;
+      if (previous.reused) state.reused -= 1;
+      for (const remoteJobId of previous.remoteJobIds) remoteJobs.delete(remoteJobId);
+    } else if (previous?.outcome === "failure") {
+      state.failed -= 1;
+    }
+
+    outcomeState.set(outcome.sourceId, outcome);
+    if (outcome.outcome === "success") {
+      state.written += 1;
+      if (outcome.reused) state.reused += 1;
+      for (const remoteJobId of outcome.remoteJobIds) remoteJobs.add(remoteJobId);
+    } else {
+      state.failed += 1;
+      state.lastError = outcome.error;
+    }
+    state.remotePending = Math.max(
+      0,
+      remoteJobs.size - state.remoteCompleted - state.remoteFailed,
+    );
+  };
+
   adapter.setIssueHandler(async (issue) => {
-    state.failed += 1;
-    state.lastError = issue.error;
-    await appendFailure(state.id, {
-      ...issue,
+    await recordOutcome({
+      sourceId: issue.sourceId,
+      outcome: "failure",
       kind: "source",
+      error: issue.error,
+      retryable: false,
       occurredAt: new Date().toISOString(),
     });
     options.onProgress?.({
@@ -158,7 +234,6 @@ export async function migrate(
     });
   });
 
-  const seen = await loadProcessedIds(state.id, state.processedIds ?? []);
   let batch: SourceRecord[] = [];
 
   const commitBatch = async (): Promise<void> => {
@@ -167,21 +242,21 @@ export async function migrate(
     batch = [];
     for (const outcome of outcomes) {
       if (outcome.kind === "success") {
-        state.written += 1;
-        if (outcome.reused) state.reused += 1;
-        seen.add(outcome.sourceId);
-        await appendProcessedId(state.id, outcome.sourceId);
-        for (const remoteJobId of outcome.remoteJobIds) {
-          await appendRemoteJob(state.id, remoteJobId);
-          state.remotePending += 1;
-        }
-      } else {
-        state.failed += 1;
-        state.lastError = outcome.error;
-        await appendFailure(state.id, {
+        await recordOutcome({
           sourceId: outcome.sourceId,
+          outcome: "success",
+          reused: outcome.reused,
+          remoteJobIds: outcome.remoteJobIds,
+          occurredAt: new Date().toISOString(),
+        });
+        seen.add(outcome.sourceId);
+      } else {
+        await recordOutcome({
+          sourceId: outcome.sourceId,
+          outcome: "failure",
           error: outcome.error,
           kind: "write",
+          retryable: outcome.retryable,
           occurredAt: new Date().toISOString(),
         });
       }
