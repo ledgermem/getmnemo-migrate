@@ -28,7 +28,7 @@ import {
 import { MnemoWriter } from "./lib/mnemo-writer.js";
 import { verifyRetrieval, type VerificationQuestion } from "./lib/verification.js";
 
-const VERSION = "0.2.1";
+const VERSION = "0.3.0";
 
 interface CommonAdapterOpts {
   file?: string;
@@ -133,9 +133,10 @@ function printSummary(state: JobState, json = false): void {
     process.stdout.write(`${JSON.stringify({ schemaVersion: "getmnemo-migrate.report.v1", job: state }, null, 2)}\n`);
     return;
   }
+  const primaryLabel = state.lane === "document" ? "records accepted" : "memories stored";
   process.stdout.write(
     `\n${kleur.green("✓")} job ${kleur.bold(state.id)}: ${state.status}\n` +
-      `  records written: ${state.written}\n` +
+      `  ${primaryLabel.padEnd(17)}: ${state.written}\n` +
       `  records reused:  ${state.reused}\n` +
       `  write failures:  ${state.failed}\n` +
       `  jobs completed:  ${state.remoteCompleted}\n` +
@@ -268,12 +269,14 @@ export function buildCli(): Command {
       if (jobs.length === 0) process.stdout.write("No migration jobs yet.\n");
       for (const job of jobs.slice(0, 20)) {
         process.stdout.write(
-          `${job.id}  ${job.status.padEnd(22)} ${job.source.padEnd(12)} ${job.written}/${job.total ?? "?"} written\n`,
+          `${job.id}  ${job.status.padEnd(22)} ${job.source.padEnd(12)} ${job.written}/${job.total ?? "?"} ${job.lane === "document" ? "accepted" : "stored"}\n`,
         );
       }
     });
 
-  const retry = program.command("retry-failed <jobId>").description("retry only failed writes as a new job");
+  const retry = program
+    .command("retry-failed <jobId>")
+    .description("retry only unresolved retryable writes as a new job");
   addRunOptions(retry, false).action(async (jobId: string, opts: RunOpts) => {
     const original = await readJob(jobId);
     const failures = await loadFailures(jobId);
@@ -282,7 +285,9 @@ export function buildCli(): Command {
         .filter((failure) => failure.kind !== "source" && failure.retryable !== false)
         .map((failure) => failure.sourceId),
     );
-    if (sourceIds.size === 0) throw new Error(`job ${jobId} has no failed writes to retry`);
+    if (sourceIds.size === 0) {
+      throw new Error(`job ${jobId} has no unresolved retryable writes`);
+    }
     const adapterConfig = mergeAdapterConfig(original.adapterConfig, opts);
     const adapter = createAdapter(original.source, adapterConfig);
     const writer = getWriter();

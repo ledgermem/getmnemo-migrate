@@ -51,7 +51,7 @@ getmnemo-migrate verify mig_... \
   --json
 ```
 
-Record the migration job ID and keep the local migration directory until acceptance is complete. A paused or interrupted import is resumed with `getmnemo-migrate resume <jobId>`; it does not restart successful records. Malformed rows and write failures are isolated in the job journal, and `retry-failed` creates a separate auditable retry job for unresolved writes.
+Record the migration job ID and keep the local migration directory until acceptance is complete. A paused or interrupted import is resumed with `getmnemo-migrate resume <jobId>`; it does not restart successful records. Each accepted record and its remote job IDs are committed together in the local outcome journal. `retry-failed` creates a separate auditable job containing only the latest unresolved retryable writes.
 
 ## Runtime API Contract
 

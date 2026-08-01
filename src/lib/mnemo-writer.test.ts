@@ -309,6 +309,40 @@ describe("MnemoWriter", () => {
     expect((results[0] as Error).message).toMatch(/receipt/i);
   });
 
+  it("fails closed when a memory receipt points at a different returned memory", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          items: Array<{ idempotencyKey: string }>;
+        };
+        const response = memoryResponse(body.items);
+        (
+          (response.receipt as { items: Array<{ memoryId: string }> }).items[0]!
+        ).memoryId = "mem_different";
+        return new Response(JSON.stringify(response), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const writer = new MnemoWriter({
+      apiKey: "key",
+      workspaceId: "workspace",
+      apiUrl: "https://api.test",
+    });
+
+    const results = await writer.writeBatch([
+      {
+        record: { sourceId: "1", content: "First memory" },
+        options: { lane: "memory", source: "mem0", containerTag: "customer:one" },
+      },
+    ]);
+
+    expect(results[0]).toBeInstanceOf(Error);
+    expect((results[0] as Error).message).toMatch(/receipt/i);
+  });
+
   it("isolates a malformed memory after a batch is rejected", async () => {
     const requestSizes: number[] = [];
     vi.stubGlobal(

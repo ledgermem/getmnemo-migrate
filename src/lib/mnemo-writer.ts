@@ -104,6 +104,12 @@ function parseMemoryReceipt(
     if (typeof item.memoryId !== "string" || item.memoryId.length === 0) {
       throw new MnemoProtocolError(`memory receipt item ${index} has no memory id`);
     }
+    const returnedMemory = value.items[index];
+    if (!isRecord(returnedMemory) || returnedMemory.id !== item.memoryId) {
+      throw new MnemoProtocolError(
+        `memory receipt item ${index} does not match the returned memory`,
+      );
+    }
     if (item.status !== "created" && item.status !== "deduplicated") {
       throw new MnemoProtocolError(`memory receipt item ${index} has an unknown status`);
     }
@@ -294,6 +300,18 @@ export class MnemoWriter implements DestinationWriter {
         }
         if (seenIndexes.size !== documents.length) {
           throw new MnemoProtocolError("document batch response omitted an input item");
+        }
+        const acceptedCount = typedResults.filter(
+          (result) => result.status === "accepted",
+        ).length;
+        const failedCount = typedResults.length - acceptedCount;
+        if (
+          response.success !== acceptedCount ||
+          response.failed !== failedCount
+        ) {
+          throw new MnemoProtocolError(
+            "document batch totals do not match item outcomes",
+          );
         }
         const byIndex = new Map(typedResults.map((result) => [result.index, result]));
         for (let index = 0; index < documents.length; index += 1) {
